@@ -3,13 +3,19 @@ import pandas as pd
 import sys
 import os
 import sqlite3
+import hashlib
 from datetime import datetime
-import traceback
 
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-from pipeline.health_analyzer import query_health_data, DB_PATH
+from pipeline.health_analyzer import (
+    DB_PATH,
+    build_prompt_pack_for_schema,
+    get_schema_payload,
+    ingest_and_register_files,
+    query_health_data,
+)
 
 # Initialize logging table
 def init_logging_table():
@@ -62,8 +68,8 @@ def log_query(user_query, generated_sql, result_count, error_message, execution_
 
 # Page configuration
 st.set_page_config(
-    page_title="Health Data Analyzer",
-    page_icon="🏥",
+    page_title="Dynamic Data Analyzer",
+    page_icon="📊",
     layout="wide",
     initial_sidebar_state="collapsed"
 )
@@ -158,8 +164,8 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 
-st.markdown('<h1 class="main-header">Health Data Analyzer</h1>', unsafe_allow_html=True)
-st.markdown('<p class="sub-header">AI-powered health data insights from natural language queries</p>', unsafe_allow_html=True)
+st.markdown('<h1 class="main-header">Dynamic Data Analyzer</h1>', unsafe_allow_html=True)
+st.markdown('<p class="sub-header">Upload multiple CSV/XLSX/XLSM files, generate schema-aware SQL, and receive domain-adaptive insights</p>', unsafe_allow_html=True)
 
 
 init_logging_table()
@@ -169,28 +175,100 @@ if 'history' not in st.session_state:
     st.session_state.history = []
 if 'session_id' not in st.session_state:
     st.session_state.session_id = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+if 'uploaded_table_name' not in st.session_state:
+    st.session_state.uploaded_table_name = []
+if 'uploaded_file_signature' not in st.session_state:
+    st.session_state.uploaded_file_signature = None
+if 'latest_schema_payload' not in st.session_state:
+    st.session_state.latest_schema_payload = None
+if 'latest_domain' not in st.session_state:
+    st.session_state.latest_domain = "general"
+if 'prompt_pack' not in st.session_state:
+    st.session_state.prompt_pack = None
 
 
 with st.container():
-    st.markdown("###  Ask a question about health data")
+    st.markdown("### Upload Data Files")
+    uploaded_files = st.file_uploader(
+        "Choose CSV/XLSX/XLSM files",
+        type=["csv", "xlsx", "xlsm"],
+        accept_multiple_files=True,
+        help="Upload one or more files. Each file is stored as a separate SQLite table with metadata."
+    )
+
+    if uploaded_files:
+        signature_source = "".join(
+            f"{f.name}:{hashlib.md5(f.getvalue()).hexdigest()}" for f in uploaded_files
+        )
+        file_signature = hashlib.md5(signature_source.encode("utf-8")).hexdigest()
+        if st.session_state.uploaded_file_signature != file_signature:
+            try:
+                result = ingest_and_register_files(uploaded_files, db_path=DB_PATH)
+                st.session_state.uploaded_table_name = result["tables"]
+                st.session_state.uploaded_file_signature = file_signature
+                schema_payload = get_schema_payload(DB_PATH)
+                st.session_state.latest_schema_payload = schema_payload
+                st.session_state.latest_domain = result.get("domain", "general")
+                st.session_state.prompt_pack = build_prompt_pack_for_schema(
+                    db_path=DB_PATH,
+                    allowed_tables=st.session_state.uploaded_table_name,
+                )
+
+                if result["tables"]:
+                    st.success(
+                        "Uploaded tables: " + ", ".join(result["tables"])
+                    )
+                if result["errors"]:
+                    for error_text in result["errors"]:
+                        st.warning(error_text)
+
+                if result.get("relationships"):
+                    st.info(
+                        f"Detected {len(result['relationships'])} possible inter-table relationship(s)."
+                    )
+            except Exception as e:
+                st.session_state.uploaded_table_name = []
+                st.error(f"Could not process uploaded files: {str(e)}")
+
+    if st.session_state.uploaded_table_name:
+        st.info(
+            "Active tables: " + ", ".join(st.session_state.uploaded_table_name)
+            + f" | Domain detected: {st.session_state.latest_domain}"
+        )
+
+        if st.session_state.latest_schema_payload:
+            with st.expander("Schema Metadata", expanded=False):
+                for table in st.session_state.latest_schema_payload.get("tables", []):
+                    st.markdown(f"**Table:** {table['table_name']} | **Rows:** {table['row_count']}")
+                    cols_df = pd.DataFrame(table.get("columns", []))
+                    if not cols_df.empty:
+                        st.dataframe(cols_df, use_container_width=True, hide_index=True)
+
+                rels = st.session_state.latest_schema_payload.get("relationships", [])
+                if rels:
+                    st.markdown("**Detected Relationships**")
+                    st.dataframe(pd.DataFrame(rels), use_container_width=True, hide_index=True)
+
+    st.markdown("---")
+    st.markdown("### Ask a question about your uploaded data")
 
    
-    st.info("**Safe Query Environment** • Only read-only SELECT queries are allowed")
+    st.info("Safe query environment: only read-only SELECT/WITH queries are allowed")
 
     # Example queries in an expander
-    with st.expander(" Example Questions"):
+    with st.expander("Example Questions"):
         col1, col2 = st.columns(2)
         with col1:
             st.markdown("""
-            - What is the average BMI of smokers?
-            - How many female patients have abnormal blood pressure?
-            - Show me the top 10 patients with highest physical activity
+            - What are the top 10 customers by total revenue?
+            - Show month over month sales trend by region.
+            - Which products have the highest return rates?
             """)
         with col2:
             st.markdown("""
-            - What is the average hemoglobin level for each stress category?
-            - Find patients who smoke, have high stress, and BMI over 30
-            - Compare physical activity between smokers and non-smokers
+            - Which patients show unusual patterns in lab results?
+            - Compare category performance across uploaded tables.
+            - Summarize key correlations in this dataset.
             """)
 
     # Query input
@@ -208,34 +286,52 @@ with st.container():
 
 # Process query
 if analyze_button and user_query.strip():
-    with st.spinner(" Analyzing your query..."):
+    if not st.session_state.uploaded_table_name:
+        st.warning("Please upload at least one CSV, XLSX, or XLSM file first.")
+        st.stop()
+
+    with st.spinner("Analyzing your query..."):
         start_time = datetime.now()
         result = None
         error_msg = None
         
         try:
             # Run the analysis
-            result = query_health_data(user_query, DB_PATH)
+            result = query_health_data(
+                user_query,
+                DB_PATH,
+                allowed_tables=st.session_state.uploaded_table_name,
+                prompt_pack_override=st.session_state.prompt_pack,
+            )
 
             # Check for errors (including safety errors)
             if result.get('error'):
                 error_msg = result['error']
-                st.error(f" {result['error']}")
+                st.error(result['error'])
                 if 'Unsafe SQL' in result['error']:
-                    st.warning(" **Security Notice:** This system only allows safe, read-only queries to protect data integrity.")
+                    st.warning("Security notice: only read-only SQL is allowed.")
                 # Continue execution instead of returning
 
             # Display results
             st.markdown("---")
-            st.markdown("###  Results")
+            st.markdown("### Results")
+
+            domain = result.get("domain", "general")
+            st.caption(f"Detected domain: {domain}")
 
             # SQL Query in expander
-            with st.expander(" Generated SQL Query", expanded=False):
+            with st.expander("Generated SQL Query", expanded=False):
                 st.code(result['sql_query'], language='sql')
+
+            with st.expander("Prompt Agent Output", expanded=False):
+                st.markdown("**Analysis Prompt**")
+                st.code(result.get("analysis_prompt", ""), language="text")
+                source = "upload-time cached prompt" if st.session_state.prompt_pack else "query-time generated prompt"
+                st.caption(f"Prompt source: {source}")
 
             # Data Results
             if result['results_df'] is not None and not result['results_df'].empty:
-                st.markdown("####  Data")
+                st.markdown("#### Data")
 
                 # Display dataframe
                 st.dataframe(
@@ -247,7 +343,7 @@ if analyze_button and user_query.strip():
                 # Summary statistics if available
                 numeric_cols = result['results_df'].select_dtypes(include=['number']).columns
                 if len(numeric_cols) > 0 and len(result['results_df']) > 1:
-                    with st.expander("  Summary Statistics"):
+                    with st.expander("Summary Statistics"):
                         st.dataframe(
                             result['results_df'][numeric_cols].describe(),
                             use_container_width=True
@@ -255,8 +351,9 @@ if analyze_button and user_query.strip():
 
             # Insights
             if result['insights']:
-                st.markdown("####  Health Insights")
-                st.info("ℹ **Disclaimer:** These are data observations only. Not medical advice. Consult healthcare professionals for medical decisions.")
+                st.markdown("#### Analysis Insights")
+                if domain == "healthcare":
+                    st.info("These are data observations only, not medical advice.")
                 st.markdown(result['insights'])
 
             # Add to history
@@ -267,8 +364,8 @@ if analyze_button and user_query.strip():
 
         except Exception as e:
             error_msg = str(e)
-            st.error(f" An error occurred: {str(e)}")
-            st.info(" Try rephrasing your question or check one of the examples above.")
+            st.error(f"An error occurred: {str(e)}")
+            st.info("Try rephrasing your question or checking table metadata.")
         
         finally:
             # Log the query
@@ -286,7 +383,7 @@ if analyze_button and user_query.strip():
             )
 
 elif analyze_button:
-    st.warning(" Please enter a question first.")
+    st.warning("Please enter a question first.")
 
 # Footer
 st.markdown("---")

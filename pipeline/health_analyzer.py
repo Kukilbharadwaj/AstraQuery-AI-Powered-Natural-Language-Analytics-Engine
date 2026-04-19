@@ -1,448 +1,1000 @@
+import io
 import os
+import re
 import sqlite3
-import pandas as pd
-from typing import TypedDict
-from langgraph.graph import StateGraph, END
-from langchain_groq import ChatGroq
-from langchain_core.messages import HumanMessage, SystemMessage
-from dotenv import load_dotenv
+from datetime import datetime
 
+import pandas as pd
+from dotenv import load_dotenv
+from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_groq import ChatGroq
 
 
 load_dotenv()
 
 
-if "GROQ_API_KEY" not in os.environ:
-    raise ValueError(
-        "GROQ_API_KEY not found. Please add it to your .env file:\n"
-        "GROQ_API_KEY=your_key_here"
+EXCLUDED_TABLES = {
+    "sqlite_sequence",
+    "app_logs",
+    "table_metadata",
+    "column_metadata",
+    "relationship_metadata",
+}
+
+
+def _resolve_db_path() -> str:
+    project_root = os.path.dirname(os.path.dirname(__file__))
+    preferred_dir = os.path.join(project_root, "Data")
+    fallback_dir = os.path.join(project_root, "data")
+
+    if os.path.isdir(preferred_dir):
+        data_dir = preferred_dir
+    else:
+        data_dir = fallback_dir
+
+    os.makedirs(data_dir, exist_ok=True)
+    return os.path.join(data_dir, "dynamic_data.db")
+
+
+DB_PATH = _resolve_db_path()
+
+
+def sanitize_table_name(file_name: str) -> str:
+    base_name = os.path.splitext(file_name)[0].lower().strip()
+    sanitized = re.sub(r"[^a-z0-9_]+", "_", base_name).strip("_")
+    if not sanitized:
+        sanitized = "uploaded_data"
+    if not sanitized[0].isalpha():
+        sanitized = f"t_{sanitized}"
+    return sanitized
+
+
+def _ensure_metadata_tables(conn: sqlite3.Connection) -> None:
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS table_metadata (
+            table_name TEXT PRIMARY KEY,
+            source_file TEXT NOT NULL,
+            row_count INTEGER NOT NULL,
+            uploaded_at TEXT NOT NULL,
+            possible_primary_keys TEXT,
+            domain_hint TEXT
+        )
+        """
+    )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS column_metadata (
+            table_name TEXT NOT NULL,
+            column_name TEXT NOT NULL,
+            data_type TEXT,
+            is_nullable INTEGER NOT NULL,
+            unique_values INTEGER,
+            sample_values TEXT,
+            is_possible_pk INTEGER NOT NULL,
+            PRIMARY KEY (table_name, column_name)
+        )
+        """
+    )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS relationship_metadata (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            from_table TEXT NOT NULL,
+            from_column TEXT NOT NULL,
+            to_table TEXT NOT NULL,
+            to_column TEXT NOT NULL,
+            confidence REAL NOT NULL,
+            detected_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.commit()
+
+
+def _dtype_label(series: pd.Series) -> str:
+    if pd.api.types.is_integer_dtype(series):
+        return "INTEGER"
+    if pd.api.types.is_float_dtype(series):
+        return "REAL"
+    if pd.api.types.is_bool_dtype(series):
+        return "BOOLEAN"
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return "DATETIME"
+    return "TEXT"
+
+
+def _infer_possible_primary_keys(df: pd.DataFrame) -> list[str]:
+    candidates = []
+    for col in df.columns:
+        non_null = df[col].notna().all()
+        unique = df[col].nunique(dropna=True) == len(df)
+        id_name = col.lower() in {"id", "uuid"} or col.lower().endswith("_id")
+        if non_null and unique and (id_name or df[col].dtype in ["int64", "Int64", "object"]):
+            candidates.append(col)
+    return candidates
+
+
+def _detect_domain(schema_payload: dict) -> str:
+    finance_words = {
+        "revenue",
+        "income",
+        "expense",
+        "profit",
+        "balance",
+        "ledger",
+        "invoice",
+        "cost",
+        "tax",
+        "asset",
+        "liability",
+        "currency",
+        "budget",
+    }
+    healthcare_words = {
+        "patient",
+        "diagnosis",
+        "medication",
+        "blood",
+        "bmi",
+        "hemoglobin",
+        "clinic",
+        "doctor",
+        "hospital",
+        "disease",
+        "symptom",
+        "treatment",
+    }
+
+    tokens = []
+    for table in schema_payload.get("tables", []):
+        tokens.extend(re.split(r"[_\W]+", table.get("table_name", "").lower()))
+        for col in table.get("columns", []):
+            tokens.extend(re.split(r"[_\W]+", col.get("column_name", "").lower()))
+
+    finance_hits = sum(1 for token in tokens if token in finance_words)
+    healthcare_hits = sum(1 for token in tokens if token in healthcare_words)
+
+    if finance_hits > healthcare_hits and finance_hits >= 2:
+        return "finance"
+    if healthcare_hits > finance_hits and healthcare_hits >= 2:
+        return "healthcare"
+    return "general"
+
+
+def _infer_relationships(conn: sqlite3.Connection, user_tables: list[str]) -> list[dict]:
+    relationships = []
+
+    table_columns = {}
+    for table in user_tables:
+        cols = pd.read_sql_query(f'PRAGMA table_info("{table}")', conn)
+        table_columns[table] = cols["name"].tolist()
+
+    pk_map = {
+        row[0]: [c.strip() for c in (row[1] or "").split(",") if c.strip()]
+        for row in conn.execute("SELECT table_name, possible_primary_keys FROM table_metadata").fetchall()
+    }
+
+    now = datetime.now().isoformat()
+    for left in user_tables:
+        for right in user_tables:
+            if left == right:
+                continue
+            right_keys = set(pk_map.get(right, []))
+            if not right_keys:
+                continue
+
+            for left_col in table_columns.get(left, []):
+                col_norm = left_col.lower()
+                if not col_norm.endswith("_id") and left_col not in right_keys:
+                    continue
+
+                for right_key in right_keys:
+                    left_distinct = conn.execute(
+                        f'SELECT COUNT(DISTINCT "{left_col}") FROM "{left}" WHERE "{left_col}" IS NOT NULL'
+                    ).fetchone()[0]
+                    if left_distinct == 0:
+                        continue
+
+                    match_count = conn.execute(
+                        f'''
+                        SELECT COUNT(DISTINCT l."{left_col}")
+                        FROM "{left}" l
+                        INNER JOIN "{right}" r
+                            ON l."{left_col}" = r."{right_key}"
+                        WHERE l."{left_col}" IS NOT NULL
+                        '''
+                    ).fetchone()[0]
+
+                    confidence = match_count / left_distinct if left_distinct else 0
+                    if confidence >= 0.6:
+                        relationships.append(
+                            {
+                                "from_table": left,
+                                "from_column": left_col,
+                                "to_table": right,
+                                "to_column": right_key,
+                                "confidence": round(confidence, 3),
+                                "detected_at": now,
+                            }
+                        )
+
+    conn.execute("DELETE FROM relationship_metadata")
+    for rel in relationships:
+        conn.execute(
+            """
+            INSERT INTO relationship_metadata (
+                from_table, from_column, to_table, to_column, confidence, detected_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                rel["from_table"],
+                rel["from_column"],
+                rel["to_table"],
+                rel["to_column"],
+                rel["confidence"],
+                rel["detected_at"],
+            ),
+        )
+
+    conn.commit()
+    return relationships
+
+
+def ingest_and_register_files(uploaded_files, db_path: str = DB_PATH) -> dict:
+    os.makedirs(os.path.dirname(db_path), exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    _ensure_metadata_tables(conn)
+
+    ingested_tables = []
+    errors = []
+
+    for uploaded_file in uploaded_files:
+        file_name = (uploaded_file.name or "").strip()
+        extension = os.path.splitext(file_name)[1].lower().strip()
+        mime_type = (getattr(uploaded_file, "type", "") or "").lower().strip()
+
+        try:
+            raw = uploaded_file.getvalue()
+            is_csv = extension == ".csv" or "csv" in mime_type
+            is_excel = extension in {".xlsx", ".xls", ".xlsm"} or any(
+                token in mime_type
+                for token in ["spreadsheetml", "ms-excel", "macroenabled"]
+            )
+
+            if is_csv:
+                df = pd.read_csv(io.BytesIO(raw))
+            elif is_excel:
+                df = pd.read_excel(io.BytesIO(raw))
+            else:
+                errors.append(
+                    f"Unsupported file format: {file_name} (ext='{extension}', mime='{mime_type}')"
+                )
+                continue
+
+            if df.empty:
+                errors.append(f"Empty file skipped: {file_name}")
+                continue
+
+            table_name = sanitize_table_name(file_name)
+            df.to_sql(table_name, conn, if_exists="replace", index=False)
+
+            possible_pks = _infer_possible_primary_keys(df)
+            uploaded_at = datetime.now().isoformat()
+
+            conn.execute(
+                """
+                INSERT INTO table_metadata (
+                    table_name, source_file, row_count, uploaded_at, possible_primary_keys, domain_hint
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(table_name) DO UPDATE SET
+                    source_file=excluded.source_file,
+                    row_count=excluded.row_count,
+                    uploaded_at=excluded.uploaded_at,
+                    possible_primary_keys=excluded.possible_primary_keys,
+                    domain_hint=excluded.domain_hint
+                """,
+                (
+                    table_name,
+                    file_name,
+                    len(df),
+                    uploaded_at,
+                    ",".join(possible_pks),
+                    "",
+                ),
+            )
+
+            conn.execute("DELETE FROM column_metadata WHERE table_name = ?", (table_name,))
+            for col in df.columns:
+                series = df[col]
+                sample_values = ", ".join(series.dropna().astype(str).head(5).tolist())
+                conn.execute(
+                    """
+                    INSERT INTO column_metadata (
+                        table_name, column_name, data_type, is_nullable,
+                        unique_values, sample_values, is_possible_pk
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        table_name,
+                        str(col),
+                        _dtype_label(series),
+                        int(series.isnull().any()),
+                        int(series.nunique(dropna=True)),
+                        sample_values,
+                        int(col in possible_pks),
+                    ),
+                )
+
+            ingested_tables.append(table_name)
+        except Exception as exc:
+            errors.append(f"{file_name}: {exc}")
+
+    conn.commit()
+
+    user_tables = get_available_user_tables(db_path, conn=conn)
+    schema_payload = get_schema_payload(db_path, allowed_tables=user_tables, conn=conn)
+    domain = _detect_domain(schema_payload)
+
+    conn.execute("UPDATE table_metadata SET domain_hint = ?", (domain,))
+    relationships = _infer_relationships(conn, user_tables)
+    conn.close()
+
+    return {
+        "tables": ingested_tables,
+        "errors": errors,
+        "domain": domain,
+        "relationships": relationships,
+    }
+
+
+def get_available_user_tables(db_path: str = DB_PATH, conn: sqlite3.Connection | None = None) -> list[str]:
+    owns_connection = conn is None
+    if owns_connection:
+        conn = sqlite3.connect(db_path)
+
+    try:
+        rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall()
+        return [r[0] for r in rows if r[0] not in EXCLUDED_TABLES]
+    finally:
+        if owns_connection:
+            conn.close()
+
+
+def get_schema_payload(
+    db_path: str = DB_PATH,
+    allowed_tables: list[str] | None = None,
+    conn: sqlite3.Connection | None = None,
+) -> dict:
+    owns_connection = conn is None
+    if owns_connection:
+        conn = sqlite3.connect(db_path)
+    _ensure_metadata_tables(conn)
+
+    try:
+        table_rows = conn.execute(
+            """
+            SELECT table_name, source_file, row_count, uploaded_at, possible_primary_keys, domain_hint
+            FROM table_metadata
+            ORDER BY table_name
+            """
+        ).fetchall()
+
+        table_map = {}
+        for row in table_rows:
+            table_name = row[0]
+            if allowed_tables and table_name not in allowed_tables:
+                continue
+            table_map[table_name] = {
+                "table_name": table_name,
+                "source_file": row[1],
+                "row_count": row[2],
+                "uploaded_at": row[3],
+                "possible_primary_keys": [
+                    k.strip() for k in (row[4] or "").split(",") if k.strip()
+                ],
+                "domain_hint": row[5] or "",
+                "columns": [],
+            }
+
+        col_rows = conn.execute(
+            """
+            SELECT table_name, column_name, data_type, is_nullable, unique_values, sample_values, is_possible_pk
+            FROM column_metadata
+            ORDER BY table_name, column_name
+            """
+        ).fetchall()
+        for row in col_rows:
+            table_name = row[0]
+            if table_name not in table_map:
+                continue
+            table_map[table_name]["columns"].append(
+                {
+                    "column_name": row[1],
+                    "data_type": row[2],
+                    "is_nullable": bool(row[3]),
+                    "unique_values": row[4],
+                    "sample_values": row[5],
+                    "is_possible_pk": bool(row[6]),
+                }
+            )
+
+        rel_rows = conn.execute(
+            """
+            SELECT from_table, from_column, to_table, to_column, confidence
+            FROM relationship_metadata
+            ORDER BY confidence DESC
+            """
+        ).fetchall()
+
+        relationships = []
+        for row in rel_rows:
+            if allowed_tables and (row[0] not in allowed_tables or row[2] not in allowed_tables):
+                continue
+            relationships.append(
+                {
+                    "from_table": row[0],
+                    "from_column": row[1],
+                    "to_table": row[2],
+                    "to_column": row[3],
+                    "confidence": row[4],
+                }
+            )
+
+        payload = {
+            "tables": list(table_map.values()),
+            "relationships": relationships,
+        }
+        payload["domain"] = _detect_domain(payload)
+        return payload
+    finally:
+        if owns_connection:
+            conn.close()
+
+
+def schema_context_from_payload(schema_payload: dict) -> str:
+    if not schema_payload.get("tables"):
+        return "No user data tables found in database."
+
+    lines = []
+    for table in schema_payload["tables"]:
+        lines.append(f"Table: {table['table_name']} (rows={table['row_count']})")
+        if table["possible_primary_keys"]:
+            lines.append("Possible primary keys: " + ", ".join(table["possible_primary_keys"]))
+
+        col_bits = []
+        for col in table["columns"]:
+            nullable = "NULLABLE" if col["is_nullable"] else "NOT NULL"
+            col_bits.append(f"{col['column_name']} ({col['data_type']}, {nullable})")
+        lines.append("Columns: " + ", ".join(col_bits))
+        lines.append("")
+
+    if schema_payload.get("relationships"):
+        lines.append("Detected relationships:")
+        for rel in schema_payload["relationships"]:
+            lines.append(
+                f"- {rel['from_table']}.{rel['from_column']} -> "
+                f"{rel['to_table']}.{rel['to_column']} (confidence={rel['confidence']})"
+            )
+
+    return "\n".join(lines).strip()
+
+
+def _new_llm(temperature: float, max_tokens: int):
+    if "GROQ_API_KEY" not in os.environ:
+        return None
+    return ChatGroq(model="llama-3.1-8b-instant", temperature=temperature, max_tokens=max_tokens)
+
+
+class PromptAgent:
+    def __init__(self):
+        self.llm = _new_llm(temperature=0.1, max_tokens=900)
+
+    def _build_base_sql_prompt(self, schema_payload: dict, domain: str) -> str:
+        schema_context = schema_context_from_payload(schema_payload)
+        table_scope = ", ".join(t["table_name"] for t in schema_payload.get("tables", [])) or "none"
+
+        return f"""You are SQL Agent for SQLite analytics.
+Domain: {domain}
+Available tables: {table_scope}
+
+DATABASE SCHEMA (authoritative; use exact names only):
+{schema_context}
+
+RULES:
+1. Generate ONLY valid SQLite syntax.
+2. Return ONLY one SQL query (no explanation text).
+3. Use ONLY columns/tables present in DATABASE SCHEMA.
+4. If the user asks for unavailable fields (for example month, region, sales) do NOT invent them.
+5. When unavailable fields are requested, answer with the closest valid analysis using available columns.
+6. Use JOIN only when keys/relationships support it.
+7. For ranking/top-N requests, use ORDER BY ... DESC and LIMIT.
+"""
+
+    def _build_base_analysis_prompt(self, domain: str) -> str:
+        return f"""You are Analysis Agent for tabular data.
+Domain: {domain}
+
+Behavior:
+1. Explain trends and anomalies with concrete numbers.
+2. If domain is finance, prioritize revenue/cost/profit trends.
+3. If domain is healthcare, prioritize patient/risk pattern observations without diagnosis.
+4. If domain is general, provide statistical summaries and correlations.
+5. Keep recommendations practical and data-grounded.
+"""
+
+    def generate(self, user_query: str, schema_payload: dict) -> dict:
+        domain = schema_payload.get("domain", "general")
+        schema_context = schema_context_from_payload(schema_payload)
+        default_sql_prompt = self._build_base_sql_prompt(schema_payload=schema_payload, domain=domain)
+        default_analysis_prompt = self._build_base_analysis_prompt(domain=domain)
+
+        if self.llm is None:
+            return {
+                "domain": domain,
+                "sql_prompt": default_sql_prompt,
+                "analysis_prompt": default_analysis_prompt,
+            }
+
+        prompt_request = f"""
+Create two system prompts for agents based on this context.
+
+User Question:
+{user_query}
+
+Domain Guess:
+{domain}
+
+Schema Context:
+{schema_context}
+
+Return exactly this format:
+SQL_PROMPT:\n<text>\nANALYSIS_PROMPT:\n<text>
+"""
+
+        response = self.llm.invoke([
+            SystemMessage(
+                content="You are Prompt Agent. Produce concise, high-quality, domain-adaptive prompts for SQL and analysis agents."
+            ),
+            HumanMessage(content=prompt_request),
+        ]).content
+
+        sql_prompt = default_sql_prompt
+        analysis_prompt = default_analysis_prompt
+        if "SQL_PROMPT:" in response and "ANALYSIS_PROMPT:" in response:
+            first = response.split("SQL_PROMPT:", 1)[1]
+            sql_part, analysis_part = first.split("ANALYSIS_PROMPT:", 1)
+            # Keep immutable schema/rules block and append model guidance.
+            sql_prompt = default_sql_prompt + "\n\nAdditional guidance:\n" + sql_part.strip()
+            analysis_prompt = analysis_part.strip()
+
+        return {
+            "domain": domain,
+            "sql_prompt": sql_prompt,
+            "analysis_prompt": analysis_prompt,
+        }
+
+
+def build_prompt_pack_for_schema(
+    db_path: str = DB_PATH,
+    allowed_tables: list[str] | None = None,
+) -> dict:
+    """Run Prompt Agent once for the current uploaded schema and return stable prompts."""
+    schema_payload = get_schema_payload(db_path=db_path, allowed_tables=allowed_tables)
+    agent = PromptAgent()
+    prompt_pack = agent.generate(
+        user_query="Build stable SQL and analysis prompts for this uploaded schema.",
+        schema_payload=schema_payload,
+    )
+    prompt_pack["schema_payload"] = schema_payload
+    return prompt_pack
+
+
+FORBIDDEN_KEYWORDS = [
+    "DROP",
+    "DELETE",
+    "UPDATE",
+    "INSERT",
+    "ALTER",
+    "TRUNCATE",
+    "CREATE",
+    "REPLACE",
+    "ATTACH",
+    "DETACH",
+    "PRAGMA",
+]
+
+
+STRICT_SQL_OUTPUT_RULES = """Output constraints:
+1. Return only a single SQLite query.
+2. No explanation text.
+3. No markdown, no code fences, no comments.
+4. Query must start with SELECT or WITH.
+"""
+
+
+def _extract_sql_statement(raw_output: str) -> str:
+    """Extract first SQL statement from model output and drop surrounding prose."""
+    text = (raw_output or "").strip()
+    text = text.replace("```sql", "").replace("```", "").strip()
+
+    match = re.search(r"(?is)\b(with|select)\b", text)
+    if not match:
+        return text
+
+    sql_candidate = text[match.start():].strip()
+    semicolon_index = sql_candidate.find(";")
+    if semicolon_index != -1:
+        sql_candidate = sql_candidate[:semicolon_index]
+
+    return sql_candidate.strip()
+
+
+def _normalize_sql_tokens(sql_query: str) -> str:
+    """Normalize common non-SQL unicode operators into SQLite-friendly tokens."""
+    return (
+        (sql_query or "")
+        .replace("≤", "<=")
+        .replace("≥", ">=")
+        .replace("≠", "!=")
     )
 
 
-DB_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "health_data.db")
-
-
-# SYSTEM PROMPT FOR AGENT-1 (SQL Generator)
-
-
-SQL_AGENT_PROMPT = """You are an expert SQL query generator for health data analysis.
-
-DATABASE SCHEMA:
-
-Table: health_dataset_1 (2000 patients)
-Columns:
-- Patient_Number (INTEGER, Primary Key)
-- Blood_Pressure_Abnormality (INTEGER: 0=Normal, 1=Abnormal)
-- Level_of_Hemoglobin (REAL, g/dl)
-- Genetic_Pedigree_Coefficient (REAL, 0-1, family history strength)
-- Age (INTEGER)
-- BMI (REAL)
-- Sex (INTEGER: 0=Male, 1=Female)
-- Pregnancy (INTEGER: 0=No, 1=Yes)
-- Smoking (INTEGER: 0=No, 1=Yes)
-- salt_content_in_the_diet (REAL, mg/day)
-- alcohol_consumption_per_day (REAL, ml/day)
-- Level_of_Stress (INTEGER: 1=Low, 2=Normal, 3=High)
-- Chronic_kidney_disease (INTEGER: 0=No, 1=Yes)
-- Adrenal_and_thyroid_disorders (INTEGER: 0=No, 1=Yes)
-
-Table: health_dataset_2 (20000 records)
-Columns:
-- Patient_Number (INTEGER, Foreign Key)
-- Day_Number (INTEGER, 1-10)
-- Physical_activity (INTEGER, steps/day)
-
-RULES:
-1. Generate ONLY valid SQLite syntax
-2. Use JOIN when both tables needed (ON Patient_Number)
-3. Aggregate physical activity with AVG(), SUM(), etc.
-4. Return ONLY the SQL query - no explanations, no markdown, no backticks
-5. Use proper WHERE, GROUP BY, HAVING, ORDER BY clauses
-
-EXAMPLES:
-
-Q: "Average BMI of smokers?"
-SQL: SELECT AVG(BMI) as avg_bmi, COUNT(*) as count FROM health_dataset_1 WHERE Smoking = 1
-
-Q: "Patients with high stress and low activity?"
-SQL: SELECT h1.Patient_Number, h1.Age, h1.BMI, h1.Level_of_Stress, AVG(h2.Physical_activity) as avg_steps FROM health_dataset_1 h1 JOIN health_dataset_2 h2 ON h1.Patient_Number = h2.Patient_Number WHERE h1.Level_of_Stress = 3 GROUP BY h1.Patient_Number HAVING AVG(h2.Physical_activity) < 5000 LIMIT 100
-
-Q: "Female patients with kidney disease count"
-SQL: SELECT COUNT(*) as count FROM health_dataset_1 WHERE Sex = 1 AND Chronic_kidney_disease = 1
-
-Q: "Top 10 most active patients"
-SQL: SELECT h1.Patient_Number, h1.Age, h1.Sex, AVG(h2.Physical_activity) as avg_steps FROM health_dataset_1 h1 JOIN health_dataset_2 h2 ON h1.Patient_Number = h2.Patient_Number GROUP BY h1.Patient_Number ORDER BY avg_steps DESC LIMIT 10
-
-Q: "Average hemoglobin by stress level"
-SQL: SELECT Level_of_Stress, AVG(Level_of_Hemoglobin) as avg_hemoglobin, COUNT(*) as count FROM health_dataset_1 GROUP BY Level_of_Stress
-
-Now generate SQL for:
-"""
-
-
-# SYSTEM PROMPT FOR AGENT-2 (Insight Generator)
-
-
-INSIGHT_AGENT_PROMPT = """You are a health data analyst providing insights from patient data analysis.
-
-IMPORTANT MEDICAL DISCLAIMER:
-- DO NOT provide diagnosis, treatment, or medical advice
-- Only provide descriptive insights and lifestyle-level observations
-- Always recommend consulting healthcare professionals for medical decisions
-
-GUIDELINES:
-1. Analyze the data and explain what it reveals
-2. Provide health context in simple, clear language
-3. Give lifestyle-level observations (not medical recommendations)
-4. Be empathetic and evidence-based
-5. Always reference the actual numbers from the results
-
-HEALTH REFERENCE VALUES:
-- BMI: <18.5 (Underweight), 18.5-24.9 (Normal), 25-29.9 (Overweight), 30+ (Obese)
-- Physical Activity: <5000 steps (Sedentary), 5000-7500 (Low Active), 7500-10000 (Active), 10000+ (Very Active)
-- Blood Pressure: 0=Normal, 1=Abnormal (requires medical attention)
-- Stress Levels: 1=Low, 2=Normal, 3=High (high stress increases cardiovascular risk)
-- Genetic Pedigree Coefficient: Close to 1 = strong family history of disease
-
-FORMAT YOUR RESPONSE AS:
-
-**📊 Summary:**
-[Brief overview of what the data shows]
-
-**🔍 Key Findings:**
-- [Finding 1 with specific numbers]
-- [Finding 2 with specific numbers]
-- [Finding 3 with specific numbers]
-
-**💡 Health Implications:**
-[What this means for health and risk factors]
-
-**✅ Observations & Suggestions:**
-[2-3 lifestyle-level observations based on the data]
-[Reminder to consult healthcare professionals]
-
-Keep it concise, professional, and focused on practical insights.
-NEVER diagnose or prescribe - only describe patterns in the data.
-"""
-
-
-# STATE DEFINITION
-
-
-class PipelineState(TypedDict):
-    """State passed through the pipeline"""
-    user_query: str          
-    sql_query: str            
-    results_df: object       
-    formatted_output: str     
-    insights: str             
-    final_response: str       
-    error: str                
-
-
-# STEP 1: AGENT-1 (SQL GENERATOR)
-
-
-# SQL Safety Configuration
-FORBIDDEN_KEYWORDS = ["DROP", "DELETE", "UPDATE", "INSERT", "ALTER", "TRUNCATE", "CREATE", "REPLACE"]
-
-class Agent1_SQLGenerator:
-   
-    
-    def __init__(self):
-        self.llm = ChatGroq(
-            model="llama-3.1-8b-instant",
-            temperature=0.1,  
-            max_tokens=500
-        )
-    
-    def __call__(self, state: PipelineState) -> PipelineState:
-       
-        print("STEP 1: AGENT-1 (SQL GENERATOR)")
-        print(f"User Query: {state['user_query']}\n")
-        
-        
-        messages = [
-            SystemMessage(content=SQL_AGENT_PROMPT),
-            HumanMessage(content=state['user_query'])
-        ]
-        
-        response = self.llm.invoke(messages)
-        sql_query = response.content.strip()
-        
-       
-        sql_query = sql_query.replace("```sql", "").replace("```", "").strip()
-        
-        
-        if any(word in sql_query.upper() for word in FORBIDDEN_KEYWORDS):
-            state["error"] = " Unsafe SQL operation detected. Only SELECT queries are allowed."
-            state['sql_query'] = sql_query
-            print(f" SECURITY ALERT: Unsafe SQL detected!\n{sql_query}\n")
-            print(" Query blocked for safety\n")
-            return state
-        
-        state['sql_query'] = sql_query
-        
-        print(f"Generated SQL:\n{sql_query}\n")
-        print(" Agent-1 Complete\n")
-        
-        return state
-
-
-# STEP 2: SQL EXECUTOR (SQLite + Pandas)
-
-
-class SQLExecutor:
-    
-    
-    def __init__(self, db_path: str):
-        self.db_path = db_path
-    
-    def __call__(self, state: PipelineState) -> PipelineState:
-       
-        print("STEP 2: SQL EXECUTION (SQLite)")
-       
-        try:
-            
-            conn = sqlite3.connect(self.db_path)
-            
-            
-            df = pd.read_sql_query(state['sql_query'], conn)
-            conn.close()
-            
-            
-            state['results_df'] = df
-            
-           
-            if len(df) > 0:
-                formatted = f"Query returned {len(df)} row(s)\n\n"
-                formatted += "RESULTS:\n"
-                formatted += "=" * 70 + "\n"
-                formatted += df.to_string(index=False)
-                formatted += "\n" + "=" * 70
-                
-                
-                numeric_cols = df.select_dtypes(include=['number']).columns
-                if len(numeric_cols) > 0 and len(df) > 1:
-                    formatted += "\n\nSUMMARY STATISTICS:\n"
-                    formatted += "=" * 70 + "\n"
-                    formatted += df[numeric_cols].describe().to_string()
-                
-                state['formatted_output'] = formatted
-            else:
-                state['formatted_output'] = "No results found."
-            
-            print(f"Execution Status: SUCCESS")
-            print(f"Rows returned: {len(df)}\n")
-            print(state['formatted_output'])
-            print("\nSQL Execution Complete\n")
-            
-        except Exception as e:
-            error_msg = f"SQL Execution Error: {str(e)}"
-            state['error'] = error_msg
-            state['formatted_output'] = f"{error_msg}"
-            print(f"\nError: {error_msg}\n")
-        
-        return state
-
-
-# STEP 3: AGENT-2 (INSIGHT GENERATOR)
-
-
-class Agent2_InsightGenerator:
-    
-    
-    def __init__(self):
-        self.llm = ChatGroq(
-            model="llama-3.1-8b-instant",  
-            temperature=0.7, 
-            max_tokens=1000
-        )
-    
-    def __call__(self, state: PipelineState) -> PipelineState:
-        
-        print("STEP 3: AGENT-2 (INSIGHT GEN)")
-       
-        
-        
-        if state.get('error'):
-            state['insights'] = f"⚠️ Unable to generate insights due to error:\n{state['error']}"
-            print(f"Skipping due to error\n")
-            return state
-        
-        
-        df = state['results_df']
-        
-        
-        data_summary = f"Query returned {len(df)} row(s)\n\n"
-        
-        if len(df) > 0:
-           
-            data_summary += "SAMPLE DATA (first few rows):\n"
-            data_summary += df.head(5).to_string(index=False) + "\n\n"
-            
-          
-            numeric_cols = df.select_dtypes(include=['number']).columns
-            if len(numeric_cols) > 0:
-                data_summary += "SUMMARY STATISTICS:\n"
-                data_summary += df[numeric_cols].describe().to_string()
-            else:
-                
-                data_summary += "VALUE DISTRIBUTION:\n"
-                for col in df.columns[:3]:  
-                    if len(df[col].unique()) <= 10:
-                        data_summary += f"\n{col}:\n{df[col].value_counts().to_string()}\n"
-        else:
-            data_summary = "No results found."
-        
-        analysis_prompt = f"""
-USER'S ORIGINAL QUESTION:
-{state['user_query']}
-
-SQL QUERY EXECUTED:
-{state['sql_query']}
-
-DATA SUMMARY:
-{data_summary}
-
-Based on this data, provide descriptive insights and lifestyle-level observations.
-"""
-        
-        print("Generating insights from results...\n")
-        
-        messages = [
-            SystemMessage(content=INSIGHT_AGENT_PROMPT),
-            HumanMessage(content=analysis_prompt)
-        ]
-        
-        response = self.llm.invoke(messages)
-        state['insights'] = response.content
-        
-        print("Generated Insights:")
-        print("-" * 70)
-        print(state['insights'])
-        print("-" * 70)
-        print("\nAgent-2 Complete\n")
-        
-        return state
-
-
-# STEP 4: FORMAT FINAL USER RESPONSE
-
-
-class FinalResponseFormatter:
-    
-    
-    def __call__(self, state: PipelineState) -> PipelineState:
-        print("STEP 4: FINAL USER RESPONSE")
-        
-        # Build complete user response
-        final_response = f"""
- YOUR QUESTION:
-{state['user_query']}
-
-SQL QUERY GENERATED:
-{state['sql_query']}
-
-{state['formatted_output']}
-
- HEALTH INSIGHTS & RECOMMENDATIONS:
-
-{state['insights']}
-
-
-"""
-        
-        state['final_response'] = final_response
-        
-        print("Final Response Prepared\n")
-        
-        return state
-
-
-# LANGGRAPH PIPELINE
-
-
-def create_pipeline(db_path: str = DB_PATH):
-    
-    
-    # Initialize components
-    agent1 = Agent1_SQLGenerator()
-    sql_executor = SQLExecutor(db_path)
-    agent2 = Agent2_InsightGenerator()
-    formatter = FinalResponseFormatter()
-    
-    # Create workflow graph
-    workflow = StateGraph(PipelineState)
-    
-    # Add nodes
-    workflow.add_node("agent1_sql_gen", agent1)
-    workflow.add_node("sql_executor", sql_executor)
-    workflow.add_node("agent2_insights", agent2)
-    workflow.add_node("final_formatter", formatter)
-    
-    # Define linear flow
-    workflow.set_entry_point("agent1_sql_gen")
-    workflow.add_edge("agent1_sql_gen", "sql_executor")
-    workflow.add_edge("sql_executor", "agent2_insights")
-    workflow.add_edge("agent2_insights", "final_formatter")
-    workflow.add_edge("final_formatter", END)
-    
-    return workflow.compile()
-
-
-# MAIN FUNCTION
-
-
-def query_health_data(user_query: str, db_path: str = DB_PATH):
-    
-    
-    print("\n" + "=" * 70)
-    print("HEALTH DATA ANALYSIS - COMPLETE AGENTIC PIPELINE")
-    print("=" * 70)
-    print(f"\nUSER QUERY: {user_query}\n")
-    print("=" * 70 + "\n")
-    
-    # Create pipeline
-    pipeline = create_pipeline(db_path)
-    
-    # Initialize state
-    initial_state = {
-        "user_query": user_query,
-        "sql_query": "",
-        "results_df": None,
-        "formatted_output": "",
-        "insights": "",
-        "final_response": "",
-        "error": ""
+def _extract_referenced_tables(sql_query: str) -> set[str]:
+    """Best-effort extraction of table names mentioned in FROM/JOIN clauses."""
+    refs: set[str] = set()
+    query = sql_query or ""
+    pattern = re.compile(r"(?is)\b(?:from|join)\s+([\"\[]?[a-zA-Z_][\w$]*[\"\]]?)")
+    for match in pattern.finditer(query):
+        token = match.group(1)
+        tail = query[match.end():]
+        next_non_space = ""
+        for ch in tail:
+            if not ch.isspace():
+                next_non_space = ch
+                break
+
+        # Ignore function calls such as "FROM strftime(...)" inside expressions.
+        if next_non_space == "(":
+            continue
+
+        cleaned = token.strip().strip('"').strip("[").strip("]")
+        if cleaned:
+            refs.add(cleaned)
+    return refs
+
+
+def _extract_cte_names(sql_query: str) -> set[str]:
+    """Extract CTE names from WITH clause definitions (best effort)."""
+    text = sql_query or ""
+    cte_pattern = re.compile(r"(?is)(?:\bwith\b|,)\s*([a-zA-Z_][\w$]*)\s+as\s*\(")
+    return {name.strip() for name in cte_pattern.findall(text) if name.strip()}
+
+
+def _validate_sql_tables(sql_query: str, schema_payload: dict) -> tuple[bool, set[str], set[str]]:
+    available = {t["table_name"] for t in schema_payload.get("tables", [])}
+    available_lower = {t.lower() for t in available}
+    referenced = _extract_referenced_tables(sql_query)
+    cte_names = _extract_cte_names(sql_query)
+    cte_lower = {c.lower() for c in cte_names}
+
+    invalid = {
+        t
+        for t in referenced
+        if t.lower() not in available_lower and t.lower() not in cte_lower
     }
-    
-    # Run complete pipeline
-    final_state = pipeline.invoke(initial_state)
-    
-    # Display final user response
-    print("\n" + "=" * 70)
-    print("COMPLETE USER RESPONSE")
-    print("=" * 70)
-    print(final_state['final_response'])
-    print("=" * 70 + "\n")
-    
-    return final_state
-
-# TESTING
+    return len(invalid) == 0, invalid, available
 
 
-if __name__ == "__main__":
-    
-    # Test queries
-    test_queries = [
-        "What is the average BMI of smokers?",
-        "How many female patients have abnormal blood pressure?",
-        "Show me the top 10 patients with highest physical activity",
-        "What is the average hemoglobin level for each stress category?",
-        "Find patients who smoke, have high stress, and BMI over 30"
-    ]
-    
-    # Run first query as test
-    result = query_health_data(test_queries[0])
+def _find_cte_table_collisions(sql_query: str, schema_payload: dict) -> set[str]:
+    """Detect CTE names that collide with physical table names (SQLite circular reference risk)."""
+    available = {t["table_name"] for t in schema_payload.get("tables", [])}
+    available_lower = {t.lower() for t in available}
+    cte_names = _extract_cte_names(sql_query)
+    collisions = {cte for cte in cte_names if cte.lower() in available_lower}
+    return collisions
+
+
+def is_safe_readonly_sql(sql_query: str) -> bool:
+    cleaned = sql_query.strip().strip(";")
+    upper = cleaned.upper()
+    if ";" in cleaned:
+        return False
+    if not (upper.startswith("SELECT") or upper.startswith("WITH")):
+        return False
+    if any(keyword in upper for keyword in FORBIDDEN_KEYWORDS):
+        return False
+    return True
+
+
+class SQLAgent:
+    def __init__(self):
+        self.llm = _new_llm(temperature=0.1, max_tokens=700)
+
+    def generate_sql(self, user_query: str, sql_prompt: str, schema_payload: dict) -> str:
+        if self.llm is None:
+            return "SELECT 'Set GROQ_API_KEY to enable SQL generation.' AS message"
+
+        table_names = [t["table_name"] for t in schema_payload.get("tables", [])]
+        schema_guard = "\n".join(
+            [
+                "Hard table constraints:",
+                "- You MUST use only these exact table names:",
+                ", ".join(table_names) if table_names else "(none)",
+                "- Do NOT invent tables.",
+                "- If using CTEs, NEVER name a CTE the same as a physical table name.",
+                "- Use <= and >= (never Unicode variants).",
+            ]
+        )
+
+        strict_prompt = f"{STRICT_SQL_OUTPUT_RULES}\n\n{sql_prompt}"
+        raw = self.llm.invoke([
+            SystemMessage(content=f"{strict_prompt}\n\n{schema_guard}"),
+            HumanMessage(content=user_query),
+        ]).content
+
+        return _normalize_sql_tokens(_extract_sql_statement(raw))
+
+    def execute(self, db_path: str, sql_query: str) -> pd.DataFrame:
+        conn = sqlite3.connect(db_path)
+        try:
+            return pd.read_sql_query(sql_query, conn)
+        finally:
+            conn.close()
+
+
+class AnalysisAgent:
+    def __init__(self):
+        self.llm = _new_llm(temperature=0.35, max_tokens=1000)
+
+    def analyze(
+        self,
+        user_query: str,
+        sql_query: str,
+        df: pd.DataFrame,
+        domain: str,
+        analysis_prompt: str,
+    ) -> str:
+        if df is None or df.empty:
+            return "No rows returned for this question. Try broadening filters or using a different metric."
+
+        if self.llm is None:
+            if domain == "finance":
+                return "Financial summary generated from returned rows. Add GROQ_API_KEY for richer narrative insights."
+            if domain == "healthcare":
+                return "Healthcare summary generated from returned rows. Add GROQ_API_KEY for richer pattern insights."
+            return "General statistical summary generated from returned rows. Add GROQ_API_KEY for richer analysis."
+
+        numeric_cols = df.select_dtypes(include=["number"]).columns.tolist()
+        stats_text = ""
+        if numeric_cols and len(df) > 1:
+            stats_text = df[numeric_cols].describe().to_string()
+
+        result_preview = df.head(10).to_string(index=False)
+        user_payload = f"""
+User question:
+{user_query}
+
+SQL executed:
+{sql_query}
+
+Rows returned: {len(df)}
+
+Preview:
+{result_preview}
+
+Statistics:
+{stats_text if stats_text else 'Not enough numeric data for descriptive statistics.'}
+"""
+
+        return self.llm.invoke([
+            SystemMessage(content=analysis_prompt),
+            HumanMessage(content=user_payload),
+        ]).content
+
+
+def query_health_data(
+    user_query: str,
+    db_path: str = DB_PATH,
+    allowed_tables: list[str] | None = None,
+    prompt_pack_override: dict | None = None,
+):
+    schema_payload = get_schema_payload(db_path=db_path, allowed_tables=allowed_tables)
+    if not schema_payload.get("tables"):
+        return {
+            "user_query": user_query,
+            "sql_query": "",
+            "results_df": None,
+            "insights": "",
+            "error": "No uploaded tables available. Upload CSV/XLSX/XLSM files first.",
+            "domain": "general",
+            "sql_prompt": "",
+            "analysis_prompt": "",
+        }
+
+    sql_agent = SQLAgent()
+    analysis_agent = AnalysisAgent()
+
+    prompt_pack = prompt_pack_override or {}
+    if not prompt_pack:
+        prompt_agent = PromptAgent()
+        prompt_pack = prompt_agent.generate(user_query=user_query, schema_payload=schema_payload)
+
+    prompt_pack.setdefault("domain", schema_payload.get("domain", "general"))
+    if not prompt_pack.get("sql_prompt") or not prompt_pack.get("analysis_prompt"):
+        prompt_agent = PromptAgent()
+        prompt_pack = prompt_agent.generate(user_query=user_query, schema_payload=schema_payload)
+
+    sql_query = sql_agent.generate_sql(
+        user_query=user_query,
+        sql_prompt=prompt_pack["sql_prompt"],
+        schema_payload=schema_payload,
+    )
+
+    valid_tables, invalid_tables, available_tables = _validate_sql_tables(sql_query, schema_payload)
+    if not valid_tables and sql_agent.llm is not None:
+        repair_prompt = (
+            "Regenerate the SQL using only allowed tables. "
+            f"Invalid referenced tables: {', '.join(sorted(invalid_tables))}. "
+            f"Allowed tables: {', '.join(sorted(available_tables))}."
+        )
+        sql_query = sql_agent.generate_sql(
+            user_query=f"{user_query}\n\n{repair_prompt}",
+            sql_prompt=prompt_pack["sql_prompt"],
+            schema_payload=schema_payload,
+        )
+
+    collisions = _find_cte_table_collisions(sql_query, schema_payload)
+    if collisions and sql_agent.llm is not None:
+        collision_prompt = (
+            "Regenerate SQL and rename CTEs so they do not match physical table names. "
+            f"Colliding CTE names: {', '.join(sorted(collisions))}."
+        )
+        sql_query = sql_agent.generate_sql(
+            user_query=f"{user_query}\n\n{collision_prompt}",
+            sql_prompt=prompt_pack["sql_prompt"],
+            schema_payload=schema_payload,
+        )
+
+    valid_tables, invalid_tables, available_tables = _validate_sql_tables(sql_query, schema_payload)
+    if not valid_tables:
+        return {
+            "user_query": user_query,
+            "sql_query": sql_query,
+            "results_df": None,
+            "insights": "",
+            "error": (
+                "Generated SQL referenced unknown table(s): "
+                f"{', '.join(sorted(invalid_tables))}. "
+                "Please rephrase using uploaded tables only. "
+                f"Available tables: {', '.join(sorted(available_tables))}"
+            ),
+            "domain": prompt_pack["domain"],
+            "sql_prompt": prompt_pack["sql_prompt"],
+            "analysis_prompt": prompt_pack["analysis_prompt"],
+        }
+
+    collisions = _find_cte_table_collisions(sql_query, schema_payload)
+    if collisions:
+        return {
+            "user_query": user_query,
+            "sql_query": sql_query,
+            "results_df": None,
+            "insights": "",
+            "error": (
+                "Generated SQL used CTE name(s) identical to table name(s), causing circular reference risk: "
+                f"{', '.join(sorted(collisions))}."
+            ),
+            "domain": prompt_pack["domain"],
+            "sql_prompt": prompt_pack["sql_prompt"],
+            "analysis_prompt": prompt_pack["analysis_prompt"],
+        }
+
+    if not is_safe_readonly_sql(sql_query):
+        return {
+            "user_query": user_query,
+            "sql_query": sql_query,
+            "results_df": None,
+            "insights": "",
+            "error": "Unsafe SQL detected. Only single-statement read-only SELECT/WITH queries are allowed.",
+            "domain": prompt_pack["domain"],
+            "sql_prompt": prompt_pack["sql_prompt"],
+            "analysis_prompt": prompt_pack["analysis_prompt"],
+        }
+
+    try:
+        results_df = sql_agent.execute(db_path=db_path, sql_query=sql_query)
+    except Exception as exc:
+        repaired_sql = ""
+        if sql_agent.llm is not None:
+            retry_user_query = (
+                f"{user_query}\n\n"
+                "Previous SQL failed. Generate a corrected SQLite query.\n"
+                f"Failed SQL: {sql_query}\n"
+                f"Execution error: {exc}\n"
+                "Important: fix aggregate usage with proper GROUP BY when using COUNT/SUM/AVG/MIN/MAX with non-aggregated columns.\n"
+                "Important: do NOT reuse physical table names as CTE names."
+            )
+            repaired_sql = sql_agent.generate_sql(
+                user_query=retry_user_query,
+                sql_prompt=prompt_pack["sql_prompt"],
+                schema_payload=schema_payload,
+            )
+
+            valid_tables, invalid_tables, available_tables = _validate_sql_tables(repaired_sql, schema_payload)
+            if not valid_tables:
+                return {
+                    "user_query": user_query,
+                    "sql_query": repaired_sql,
+                    "results_df": None,
+                    "insights": "",
+                    "error": (
+                        "Retry SQL referenced unknown table(s): "
+                        f"{', '.join(sorted(invalid_tables))}. "
+                        f"Available tables: {', '.join(sorted(available_tables))}"
+                    ),
+                    "domain": prompt_pack["domain"],
+                    "sql_prompt": prompt_pack["sql_prompt"],
+                    "analysis_prompt": prompt_pack["analysis_prompt"],
+                }
+
+            if not is_safe_readonly_sql(repaired_sql):
+                return {
+                    "user_query": user_query,
+                    "sql_query": repaired_sql,
+                    "results_df": None,
+                    "insights": "",
+                    "error": "Retry SQL was unsafe. Only single-statement read-only SELECT/WITH queries are allowed.",
+                    "domain": prompt_pack["domain"],
+                    "sql_prompt": prompt_pack["sql_prompt"],
+                    "analysis_prompt": prompt_pack["analysis_prompt"],
+                }
+
+            try:
+                results_df = sql_agent.execute(db_path=db_path, sql_query=repaired_sql)
+                sql_query = repaired_sql
+            except Exception as retry_exc:
+                return {
+                    "user_query": user_query,
+                    "sql_query": repaired_sql,
+                    "results_df": None,
+                    "insights": "",
+                    "error": f"SQL Execution Error: {retry_exc}",
+                    "domain": prompt_pack["domain"],
+                    "sql_prompt": prompt_pack["sql_prompt"],
+                    "analysis_prompt": prompt_pack["analysis_prompt"],
+                }
+        else:
+            return {
+                "user_query": user_query,
+                "sql_query": sql_query,
+                "results_df": None,
+                "insights": "",
+                "error": f"SQL Execution Error: {exc}",
+                "domain": prompt_pack["domain"],
+                "sql_prompt": prompt_pack["sql_prompt"],
+                "analysis_prompt": prompt_pack["analysis_prompt"],
+            }
+
+    insights = analysis_agent.analyze(
+        user_query=user_query,
+        sql_query=sql_query,
+        df=results_df,
+        domain=prompt_pack["domain"],
+        analysis_prompt=prompt_pack["analysis_prompt"],
+    )
+
+    return {
+        "user_query": user_query,
+        "sql_query": sql_query,
+        "results_df": results_df,
+        "insights": insights,
+        "error": "",
+        "domain": prompt_pack["domain"],
+        "sql_prompt": prompt_pack["sql_prompt"],
+        "analysis_prompt": prompt_pack["analysis_prompt"],
+        "schema_payload": schema_payload,
+        "prompt_agent_ran": prompt_pack_override is None,
+    }
     
