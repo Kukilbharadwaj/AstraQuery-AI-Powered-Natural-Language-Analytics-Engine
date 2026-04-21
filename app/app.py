@@ -5,6 +5,8 @@ import os
 import sqlite3
 import hashlib
 from datetime import datetime
+import uuid
+import glob
 
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
@@ -27,9 +29,9 @@ from pipeline.health_analyzer import (
 # Logging table
 # ---------------------------------------------------------------------------
 
-def init_logging_table():
+def init_logging_table(db_path):
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = sqlite3.connect(db_path)
         cursor = conn.cursor()
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS app_logs (
@@ -52,10 +54,10 @@ def init_logging_table():
         print(f"Warning: Could not initialize logging table: {e}")
 
 
-def log_query(user_query, generated_sql, result_count, error_message, execution_time_ms, session_id):
+def log_query(db_path, user_query, generated_sql, result_count, error_message, execution_time_ms, session_id):
     """Log query details to database"""
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = sqlite3.connect(db_path)
         cursor = conn.cursor()
         cursor.execute('''
             INSERT INTO app_logs
@@ -81,7 +83,7 @@ def log_query(user_query, generated_sql, result_count, error_message, execution_
 # ---------------------------------------------------------------------------
 
 st.set_page_config(
-    page_title="Dynamic Data Analyzer",
+    page_title="AstraQuery",
     page_icon="📊",
     layout="wide",
     initial_sidebar_state="expanded"
@@ -178,7 +180,51 @@ st.markdown("""
 # Initialize
 # ---------------------------------------------------------------------------
 
-init_logging_table()
+@st.cache_resource
+def global_app_init():
+    data_dir = os.path.dirname(DB_PATH)
+    for db_file in glob.glob(os.path.join(data_dir, "dynamic_data_*.db*")):
+        try:
+            os.remove(db_file)
+        except Exception:
+            pass
+    return True
+
+global_app_init()
+
+class SessionDBCleanup:
+    def __init__(self, db_path):
+        self.db_path = db_path
+    def __del__(self):
+        try:
+            if os.path.exists(self.db_path): os.remove(self.db_path)
+            if os.path.exists(self.db_path + "-shm"): os.remove(self.db_path + "-shm")
+            if os.path.exists(self.db_path + "-wal"): os.remove(self.db_path + "-wal")
+        except Exception:
+            pass
+
+if 'session_db_path' not in st.session_state:
+    sess_uuid = str(uuid.uuid4())
+    data_dir = os.path.dirname(DB_PATH)
+    session_db = os.path.join(data_dir, f"dynamic_data_{sess_uuid}.db")
+    st.session_state.session_db_path = session_db
+    st.session_state._cleanup_hook = SessionDBCleanup(session_db)
+
+ACTIVE_DB_PATH = st.session_state.session_db_path
+
+import gc
+gc.collect()
+
+# Single-user aggressive cleanup: Delete any DB file that is NOT the active one
+data_dir = os.path.dirname(DB_PATH)
+for db_file in glob.glob(os.path.join(data_dir, "dynamic_data_*.db*")):
+    if not db_file.startswith(ACTIVE_DB_PATH):
+        try:
+            os.remove(db_file)
+        except Exception:
+            pass
+
+init_logging_table(ACTIVE_DB_PATH)
 
 if 'history' not in st.session_state:
     st.session_state.history = []
@@ -198,6 +244,8 @@ if 'four_agent_prompts' not in st.session_state:
     st.session_state.four_agent_prompts = {}
 if 'mode' not in st.session_state:
     st.session_state.mode = "upload"
+if 'is_default_dataset' not in st.session_state:
+    st.session_state.is_default_dataset = False
 # --- Auto-load existing tables on startup ---
 # If no tables are loaded yet but the DB has user tables, auto-load them
 if not st.session_state.uploaded_table_name:
@@ -205,12 +253,12 @@ if not st.session_state.uploaded_table_name:
         registered = get_all_registered_tables()
         if registered:
             table_names = [ds["table_name"] for ds in registered]
-            schema_payload = get_schema_payload(DB_PATH, allowed_tables=table_names)
+            schema_payload = get_schema_payload(ACTIVE_DB_PATH, allowed_tables=table_names)
             st.session_state.uploaded_table_name = table_names
             st.session_state.latest_schema_payload = schema_payload
             st.session_state.latest_domain = schema_payload.get("domain", "general")
             st.session_state.prompt_pack = build_prompt_pack_for_schema(
-                db_path=DB_PATH,
+                db_path=ACTIVE_DB_PATH,
                 allowed_tables=table_names,
             )
             st.session_state.four_agent_prompts = get_four_agent_prompts(
@@ -227,81 +275,32 @@ if not st.session_state.uploaded_table_name:
 with st.sidebar:
     st.markdown("## 🔧 Pipeline Control")
 
-    # Health check
-    health = check_pipeline_health()
-    if health.get("healthy"):
-        st.success(f"✅ {health['summary']}")
-    elif health.get("functional"):
-        st.warning(f"⚠️ {health['summary']}")
-    else:
-        st.error(f"❌ {health['summary']}")
+    if st.button("🗑️ Clear Session DB (Reset)", help="Deletes the current session DB and resets the UI.", use_container_width=True):
+        # Explicitly delete the localized session file
+        try:
+            if os.path.exists(ACTIVE_DB_PATH): os.remove(ACTIVE_DB_PATH)
+            if os.path.exists(ACTIVE_DB_PATH + "-shm"): os.remove(ACTIVE_DB_PATH + "-shm")
+            if os.path.exists(ACTIVE_DB_PATH + "-wal"): os.remove(ACTIVE_DB_PATH + "-wal")
+        except Exception:
+            pass
+        
+        st.session_state.clear()
+        st.rerun()
 
-    # Health details
-    with st.expander("Health Details", expanded=False):
-        for check in health.get("checks", []):
-            icon = "✅" if check["passed"] else "❌"
-            st.markdown(f"{icon} **{check['check']}**: {check['detail']}")
 
-    st.markdown("---")
-
-    # Mode selection
-    st.markdown("### 📂 Data Source")
-    mode = st.radio(
-        "Choose data mode:",
-        ["Upload New Data", "Query Existing Tables"],
-        index=0 if st.session_state.mode == "upload" else 1,
-        help="Upload new files or query datasets already in the database.",
-    )
-    st.session_state.mode = "upload" if mode == "Upload New Data" else "existing"
-
-    # Show registered datasets
-    if st.session_state.mode == "existing":
-        registered = get_all_registered_tables()
-        if registered:
-            st.markdown("### 📋 Available Datasets")
-            for ds in registered:
-                st.markdown(f"- **{ds['table_name']}** ({ds['row_count']} rows)")
-                st.caption(f"  From: {ds['file_name']}")
-
-            if st.button("Load These Tables", use_container_width=True, type="primary"):
-                table_names = [ds["table_name"] for ds in registered]
-                st.session_state.uploaded_table_name = table_names
-                schema_payload = get_schema_payload(DB_PATH, allowed_tables=table_names)
-                st.session_state.latest_schema_payload = schema_payload
-                st.session_state.latest_domain = schema_payload.get("domain", "general")
-                st.session_state.prompt_pack = build_prompt_pack_for_schema(
-                    db_path=DB_PATH,
-                    allowed_tables=table_names,
-                )
-                st.session_state.four_agent_prompts = get_four_agent_prompts(
-                    prompt_pack=st.session_state.prompt_pack,
-                    schema_payload=schema_payload,
-                )
-                st.success(f"Loaded {len(table_names)} table(s)")
-                st.rerun()
-        else:
-            st.info("No datasets registered yet. Upload data first.")
-
-    st.markdown("---")
-
-    # Query history
-    if st.session_state.history:
-        st.markdown("### 📜 Query History")
-        for i, entry in enumerate(reversed(st.session_state.history[-10:])):
-            with st.expander(f"Q{len(st.session_state.history) - i}: {entry['query'][:40]}...", expanded=False):
-                st.markdown(f"**Query:** {entry['query']}")
-                if entry.get("result", {}).get("error"):
-                    st.error(entry["result"]["error"][:200])
-                elif entry.get("result", {}).get("results_df") is not None:
-                    st.caption(f"Rows: {len(entry['result']['results_df'])}")
 
 # ---------------------------------------------------------------------------
 # Main content
 # ---------------------------------------------------------------------------
 
-st.markdown('<h1 class="main-header">Dynamic Data Analyzer</h1>', unsafe_allow_html=True)
+st.markdown('<h1 class="main-header">AstraQuery</h1>', unsafe_allow_html=True)
 st.markdown('<p class="sub-header">Upload CSV/XLSX/XLSM files, generate schema-aware SQL, and receive domain-adaptive insights</p>', unsafe_allow_html=True)
 st.warning("⚠️ This analysis is AI-generated and may not be fully accurate. Please verify results before use.")
+st.info("""
+**⚠️ Disclaimer: This application uses a temporary, session-based database.**  
+All uploaded or generated data is stored only for the duration of your session and is automatically deleted after the session ends or is reset.  
+No data is permanently stored or shared across users.
+""")
 
 # ---------------------------------------------------------------------------
 # Upload section (only in upload mode)
@@ -311,30 +310,64 @@ if st.session_state.mode == "upload":
     with st.container():
         st.markdown("### 📤 Upload Data Files")
         uploaded_files = st.file_uploader(
-            "Choose CSV/XLSX/XLSM files",
+            "Choose up to 3 CSV/XLSX/XLSM files (Max 5MB each)",
             type=["csv", "xlsx", "xlsm"],
             accept_multiple_files=True,
-            help="Upload one or more files. Each file is stored as a separate SQLite table with metadata."
+            help="Upload up to 3 files (max 5MB each). Each file is stored as a separate SQLite table with metadata."
         )
 
+        files_to_process = uploaded_files
         if uploaded_files:
+            st.session_state.is_default_dataset = False
+
+        if st.button("📥 Load Default Sample Dataset", help="Load predefined sample datasets if you don't have your own data."):
+            import glob
+            raw_dir = os.path.join(os.path.dirname(__file__), '..', 'Data', 'raw')
+            default_files = glob.glob(os.path.join(raw_dir, '*.*'))
+            
+            if not default_files:
+                st.error("No default datasets found in Data/raw/")
+            else:
+                class MockUploadedFile:
+                    def __init__(self, path):
+                        self.name = os.path.basename(path)
+                        with open(path, "rb") as f:
+                            self._data = f.read()
+                        self.type = "application/vnd.ms-excel.sheet.macroEnabled.12" if path.endswith(".xlsm") else "text/csv"
+                        self.size = len(self._data)
+                    def getvalue(self):
+                        return self._data
+                
+                files_to_process = [MockUploadedFile(p) for p in default_files]
+                st.session_state.is_default_dataset = True
+
+        if files_to_process:
+            if len(files_to_process) > 3:
+                st.error("⚠️ Maximum 3 files can be uploaded at once. Please remove some files.")
+                st.stop()
+                
+            invalid_size_files = [f.name for f in files_to_process if getattr(f, 'size', len(f.getvalue())) > 5 * 1024 * 1024]
+            if invalid_size_files:
+                st.error(f"⚠️ The following files exceed the 5MB size limit: {', '.join(invalid_size_files)}. Please upload smaller files.")
+                st.stop()
+
             signature_source = "".join(
-                f"{f.name}:{hashlib.md5(f.getvalue()).hexdigest()}" for f in uploaded_files
+                f"{f.name}:{hashlib.md5(f.getvalue()).hexdigest()}" for f in files_to_process
             )
             file_signature = hashlib.md5(signature_source.encode("utf-8")).hexdigest()
             if st.session_state.uploaded_file_signature != file_signature:
                 try:
                     with st.spinner("Processing files... (AI-guided preprocessing)"):
-                        result = ingest_and_register_files(uploaded_files, db_path=DB_PATH)
+                        result = ingest_and_register_files(files_to_process, db_path=ACTIVE_DB_PATH)
                     st.session_state.uploaded_table_name = result["tables"]
                     st.session_state.uploaded_file_signature = file_signature
-                    schema_payload = get_schema_payload(DB_PATH)
+                    schema_payload = get_schema_payload(ACTIVE_DB_PATH)
                     st.session_state.latest_schema_payload = schema_payload
                     st.session_state.latest_domain = result.get("domain", "general")
 
                     with st.spinner("Generating agent prompts..."):
                         st.session_state.prompt_pack = build_prompt_pack_for_schema(
-                            db_path=DB_PATH,
+                            db_path=ACTIVE_DB_PATH,
                             allowed_tables=st.session_state.uploaded_table_name,
                         )
                         st.session_state.four_agent_prompts = get_four_agent_prompts(
@@ -383,7 +416,7 @@ if st.session_state.uploaded_table_name:
                     if not display_cols.empty:
                         st.dataframe(display_cols, use_container_width=True, hide_index=True)
 
-                storage_status = check_processed_table_in_sqlite(table["table_name"], db_path=DB_PATH)
+                storage_status = check_processed_table_in_sqlite(table["table_name"], db_path=ACTIVE_DB_PATH)
                 if storage_status.get("stored"):
                     st.success(
                         f"✅ Stored in SQLite — {storage_status.get('row_count', 0)} rows"
@@ -463,7 +496,7 @@ if st.session_state.uploaded_table_name:
                 # Preview cleaned data
                 preview_df = get_table_preview_after_preprocessing(
                     table_name=table["table_name"],
-                    db_path=DB_PATH,
+                    db_path=ACTIVE_DB_PATH,
                     limit=10,
                 )
                 if not preview_df.empty:
@@ -489,11 +522,6 @@ if st.session_state.uploaded_table_name:
                 st.markdown("**🔗 Detected Relationships**")
                 st.dataframe(pd.DataFrame(rels), use_container_width=True, hide_index=True)
 
-        with st.expander("🤖 All 4 Agent Prompts", expanded=False):
-            prompts = st.session_state.four_agent_prompts or {}
-            for agent_name, prompt_text in prompts.items():
-                st.markdown(f"**{agent_name}**")
-                st.code(prompt_text or "", language="text")
 
 # ---------------------------------------------------------------------------
 # Query section
@@ -503,31 +531,42 @@ st.markdown("---")
 st.markdown("### 🔍 Ask a question about your data")
 st.info("🛡️ Safe query environment: only read-only SELECT/WITH queries are allowed")
 
-with st.expander("💡 Example Questions"):
-    col1, col2 = st.columns(2)
-    with col1:
-        st.markdown("""
-        - What are the top 10 records by a numeric column?
-        - Show the average of a numeric metric grouped by category.
-        - Which categories have the highest counts?
-        """)
+if st.session_state.is_default_dataset:
+    with st.expander("💡 Example Questions", expanded=True):
+        col1, col2 = st.columns(2)
+        with col1:
+            st.markdown("""
+            - What is the age of the patient who has the highest physical activity?
+            - Which patient has the highest BMI among those with the lowest physical activity?
+            - What is the average Level_of_Stress for patients who have above-average physical activity?
+            """)
+        with col2:
+            st.markdown("""
+            - How many patients with Chronic_kidney_disease have low physical activity?
+            - What is the average Level_of_Hemoglobin of patients grouped by physical activity levels?
+            - Which gender (Sex) has higher average physical activity and what is their average age?
+            """)
+
+query_count = len(st.session_state.history)
+query_limit = 5
+queries_remaining = query_limit - query_count
+
+if queries_remaining > 0:
+    st.success(f"💬 You have {queries_remaining} queries remaining in this session.")
+    user_query = st.text_area(
+        "Enter your question:",
+        placeholder="e.g., What is the average value grouped by category?",
+        height=100,
+        label_visibility="collapsed"
+    )
+
+    col1, col2, col3 = st.columns([1, 1, 1])
     with col2:
-        st.markdown("""
-        - Compare metrics across different groups.
-        - Find records matching specific conditions.
-        - Summarize key statistics for the dataset.
-        """)
-
-user_query = st.text_area(
-    "Enter your question:",
-    placeholder="e.g., What is the average value grouped by category?",
-    height=100,
-    label_visibility="collapsed"
-)
-
-col1, col2, col3 = st.columns([1, 1, 1])
-with col2:
-    analyze_button = st.button("🚀 Analyze", use_container_width=True, type="primary")
+        analyze_button = st.button("🚀 Analyze", use_container_width=True, type="primary")
+else:
+    st.error("🛑 You have reached the maximum limit of 5 queries for this session. Please click '🗑️ Clear Session DB' in the sidebar to start a new session.")
+    user_query = ""
+    analyze_button = False
 
 # ---------------------------------------------------------------------------
 # Process query
@@ -546,7 +585,7 @@ if analyze_button and user_query.strip():
         try:
             result = query_health_data(
                 user_query,
-                DB_PATH,
+                ACTIVE_DB_PATH,
                 allowed_tables=st.session_state.uploaded_table_name,
                 prompt_pack_override=st.session_state.prompt_pack,
             )
@@ -658,6 +697,7 @@ if analyze_button and user_query.strip():
             generated_sql = result.get('sql_query', '') if result else ''
 
             log_query(
+                ACTIVE_DB_PATH,
                 user_query=user_query,
                 generated_sql=generated_sql,
                 result_count=result_count,
