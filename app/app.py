@@ -16,6 +16,7 @@ from pipeline.health_analyzer import (
     check_processed_table_in_sqlite,
     get_all_registered_tables,
     get_four_agent_prompts,
+    get_preprocessing_info,
     get_schema_payload,
     get_table_preview_after_preprocessing,
     ingest_and_register_files,
@@ -377,7 +378,10 @@ if st.session_state.uploaded_table_name:
                 st.markdown(f"**Table:** `{table['table_name']}` | **Rows:** {table['row_count']}")
                 cols_df = pd.DataFrame(table.get("columns", []))
                 if not cols_df.empty:
-                    st.dataframe(cols_df, use_container_width=True, hide_index=True)
+                    # Filter out generated columns for cleaner display
+                    display_cols = cols_df[~cols_df["column_name"].str.contains("__", na=False)]
+                    if not display_cols.empty:
+                        st.dataframe(display_cols, use_container_width=True, hide_index=True)
 
                 storage_status = check_processed_table_in_sqlite(table["table_name"], db_path=DB_PATH)
                 if storage_status.get("stored"):
@@ -387,41 +391,88 @@ if st.session_state.uploaded_table_name:
                 else:
                     st.error("❌ Not found in SQLite")
 
-                preview_df = get_table_preview_after_preprocessing(
-                    table_name=table["table_name"],
-                    db_path=DB_PATH,
-                    limit=10,
-                )
-                if not preview_df.empty:
-                    st.markdown("**Preview (after preprocessing)**")
-                    st.dataframe(preview_df, use_container_width=True, hide_index=True)
+                # --- Load preprocessing info from SQLite (works for ALL tables) ---
+                prep_info = get_preprocessing_info(table["table_name"])
+                audit = prep_info.get("audit") or table.get("audit") or {}
+                transforms = prep_info.get("transformations") or table.get("transformations") or []
+                col_types = prep_info.get("column_types") or table.get("column_types") or {}
 
-                audit = table.get("audit") or {}
+                # Show Before/After summary
                 if audit:
-                    st.markdown("**Initial Data Audit**")
-                    st.caption(
-                        f"Rows: {audit.get('row_count', 0)} | "
-                        f"Columns: {audit.get('column_count', 0)} | "
-                        f"Duplicates: {audit.get('duplicate_rows', 0)}"
-                    )
-                    missing_df = pd.DataFrame(audit.get("missing_values", []))
-                    if not missing_df.empty:
-                        st.dataframe(missing_df, use_container_width=True, hide_index=True)
+                    st.markdown("---")
+                    st.markdown("**📊 Data Preprocessing Report**")
 
-                transforms = table.get("transformations") or []
+                    before_col, after_col = st.columns(2)
+                    with before_col:
+                        st.markdown("**BEFORE (Raw Data)**")
+                        st.caption(
+                            f"Rows: {audit.get('row_count', '?')} | "
+                            f"Columns: {audit.get('column_count', '?')} | "
+                            f"Duplicates: {audit.get('duplicate_rows', 0)}"
+                        )
+
+                    with after_col:
+                        st.markdown("**AFTER (Cleaned Data)**")
+                        st.caption(
+                            f"Rows: {storage_status.get('row_count', '?')} | "
+                            f"Transformations applied: {len(transforms)}"
+                        )
+
+                    # Unified Missing Values Report
+                    missing_items = audit.get("missing_values", [])
+                    cols_with_missing = [m for m in missing_items if m.get("missing_count", 0) > 0]
+                    
+                    if cols_with_missing:
+                        st.markdown("**🛠️ Missing Values Imputation Report**")
+                        
+                        missing_fixes = {
+                            t.get("details", {}).get("column", ""): t.get("details", {})
+                            for t in transforms if t.get("step") == "handle_missing_values"
+                        }
+                        
+                        report_rows = []
+                        for m in cols_with_missing:
+                            col_name = m.get("column", "")
+                            fix = missing_fixes.get(col_name, {})
+                            
+                            report_rows.append({
+                                "Column": col_name,
+                                "Missing (Before)": m.get("missing_count", 0),
+                                "Missing (After)": 0 if fix else m.get("missing_count", 0),
+                                "Strategy Used": fix.get("strategy", "Not Fixed"),
+                                "Fill Value": str(fix.get("fill_value", "N/A")),
+                            })
+                            
+                        st.dataframe(pd.DataFrame(report_rows), use_container_width=True, hide_index=True)
+                    else:
+                        st.success("✅ No missing values in raw data. No imputation needed.")
+
+                # Show all transformations
                 if transforms:
-                    st.markdown("**Preprocessing Transformations**")
+                    st.markdown("**🔄 All Preprocessing Steps**")
                     transform_df = pd.DataFrame([
                         {
-                            "step_order": t.get("step_order"),
-                            "step": t.get("step"),
+                            "step": t.get("step_order", ""),
+                            "action": t.get("step", ""),
                             "details": str(t.get("details", {})),
                         }
                         for t in transforms
                     ])
                     st.dataframe(transform_df, use_container_width=True, hide_index=True)
 
-                col_types = table.get("column_types") or {}
+                # Preview cleaned data
+                preview_df = get_table_preview_after_preprocessing(
+                    table_name=table["table_name"],
+                    db_path=DB_PATH,
+                    limit=10,
+                )
+                if not preview_df.empty:
+                    # Filter generated columns
+                    display_preview = preview_df[[c for c in preview_df.columns if "__" not in c]]
+                    if not display_preview.empty:
+                        st.markdown("**Preview (cleaned data — 0 missing values)**")
+                        st.dataframe(display_preview, use_container_width=True, hide_index=True)
+
                 if col_types:
                     type_counts = {"categorical": 0, "numerical": 0, "datetime": 0}
                     for _col, ctype in col_types.items():

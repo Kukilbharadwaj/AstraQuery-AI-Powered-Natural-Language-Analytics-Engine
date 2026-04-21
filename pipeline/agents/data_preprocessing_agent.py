@@ -45,16 +45,17 @@ COLUMNS_TO_DROP:
 - column_name (only constant columns or columns with >95% missing)
 
 IMPORTANT RULES:
-1. For numeric columns with <10% missing: use median imputation
-2. For numeric columns with 10-50% missing: use mean imputation
-3. For numeric columns with >50% missing: recommend dropping
-4. For categorical columns: use mode imputation (fallback: UNKNOWN)
-5. For ID/primary key columns: never encode, never normalize
-6. For categorical with <=6 unique values: one_hot encoding
-7. For categorical with >6 unique values: label encoding
-8. For high-cardinality text columns (>50% unique): no encoding
-9. For numeric columns: zscore normalization
-10. Only drop columns that are constant (1 unique value) or >95% missing
+1. For continuous numeric columns with <10% missing: recommend 'median'
+2. For continuous numeric columns with 10-50% missing: recommend 'mean'
+3. For numeric columns with >50% missing: recommend 'drop_row'
+4. CRITICAL: If a numeric column acts like a boolean or category (e.g. min=0 and max=1, or name implies category like Sex/Status): recommend 'mode' or 'zero'. Do NOT recommend mean/median for binary/categorical numeric columns!
+5. For categorical text columns: recommend 'mode' (fallback: 'unknown')
+6. For ID/primary key columns: never encode, never normalize
+7. For categorical with <=6 unique values: one_hot encoding
+8. For categorical with >6 unique values: label encoding
+9. For high-cardinality text columns (>50% unique): no encoding
+10. For numeric columns: zscore normalization
+11. Only drop columns that are constant (1 unique value) or >95% missing
 """
 
 
@@ -221,6 +222,26 @@ class DataPreprocessingAgent:
             logger.info("Removed %d duplicate rows", duplicate_count)
             step_order += 1
 
+        # Parse AI advice for MISSING_STRATEGY
+        missing_strategies = {}
+        if ai_advice and "raw_advice" in ai_advice:
+            lines = ai_advice["raw_advice"].split("\n")
+            in_missing = False
+            for line in lines:
+                line = line.strip()
+                if not line: continue
+                if line.endswith(":"):
+                    if "MISSING_STRATEGY" in line:
+                        in_missing = True
+                    else:
+                        in_missing = False
+                elif in_missing and line.startswith("-"):
+                    parts = line.strip("- ").split(":")
+                    if len(parts) >= 2:
+                        cname = parts[0].strip()
+                        strat = parts[1].strip().lower()
+                        missing_strategies[cname] = strat
+
         # --- Step 2: Handle missing values (column-by-column) ---
         for item in audit.get("missing_values", []):
             col = item["column"]
@@ -233,24 +254,45 @@ class DataPreprocessingAgent:
                 continue
 
             missing_pct = item.get("missing_percentage", 0)
-
+            
+            # AI Strategy Override, fallback to heuristic
+            ai_strat = missing_strategies.get(col, "")
+            
             if pd.api.types.is_numeric_dtype(series):
-                # AI-aligned strategy: median for <10%, mean for 10-50%, flag for >50%
-                if missing_pct < 10:
-                    fill_value = float(series.median()) if not series.dropna().empty else 0.0
-                    strategy = "median_imputation"
-                elif missing_pct <= 50:
-                    fill_value = float(series.mean()) if not series.dropna().empty else 0.0
-                    strategy = "mean_imputation"
-                else:
+                if "mode" in ai_strat:
+                    mode_series = series.mode(dropna=True)
+                    fill_value = float(mode_series.iloc[0]) if not mode_series.empty else 0.0
+                    strategy = "mode_imputation (ai_guided)"
+                elif "zero" in ai_strat:
                     fill_value = 0.0
-                    strategy = "zero_fill_high_missing"
+                    strategy = "zero_fill (ai_guided)"
+                elif "mean" in ai_strat:
+                    fill_value = float(series.mean()) if not series.dropna().empty else 0.0
+                    strategy = "mean_imputation (ai_guided)"
+                elif "median" in ai_strat:
+                    fill_value = float(series.median()) if not series.dropna().empty else 0.0
+                    strategy = "median_imputation (ai_guided)"
+                else: 
+                    # Fallback Heuristic
+                    if missing_pct < 10:
+                        fill_value = float(series.median()) if not series.dropna().empty else 0.0
+                        strategy = "median_imputation"
+                    elif missing_pct <= 50:
+                        fill_value = float(series.mean()) if not series.dropna().empty else 0.0
+                        strategy = "mean_imputation"
+                    else:
+                        fill_value = 0.0
+                        strategy = "zero_fill_high_missing"
                 cleaned_df[col] = series.fillna(fill_value)
             else:
-                mode_series = series.mode(dropna=True)
-                fill_value = mode_series.iloc[0] if not mode_series.empty else "UNKNOWN"
+                if "unknown" in ai_strat:
+                    fill_value = "UNKNOWN"
+                    strategy = "unknown_imputation (ai_guided)"
+                else:
+                    mode_series = series.mode(dropna=True)
+                    fill_value = mode_series.iloc[0] if not mode_series.empty else "UNKNOWN"
+                    strategy = "mode_imputation (ai_guided)" if "mode" in ai_strat else "mode_imputation"
                 cleaned_df[col] = series.fillna(fill_value)
-                strategy = "mode_imputation"
 
             transformations.append({
                 "step_order": step_order,

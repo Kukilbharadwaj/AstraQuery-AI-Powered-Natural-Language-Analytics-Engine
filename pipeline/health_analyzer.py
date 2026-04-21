@@ -9,6 +9,7 @@ from pipeline.orchestrator import (
     build_prompt_pack_for_schema,
     check_processed_table_in_sqlite,
     get_four_agent_prompts,
+    get_preprocessing_info,
     get_table_preview_after_preprocessing,
     ingest_and_register_files,
     query_health_data,
@@ -53,6 +54,7 @@ __all__ = [
     "check_processed_table_in_sqlite",
     "query_health_data",
     "get_all_registered_tables",
+    "get_preprocessing_info",
     "check_pipeline_health",
     "sanitize_user_query",
 ]

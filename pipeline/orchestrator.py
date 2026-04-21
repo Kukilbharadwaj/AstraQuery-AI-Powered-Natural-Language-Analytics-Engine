@@ -55,6 +55,49 @@ logger = get_pipeline_logger("orchestrator")
 
 
 # ---------------------------------------------------------------------------
+# Preprocessing metadata retrieval
+# ---------------------------------------------------------------------------
+
+def get_preprocessing_info(table_name: str, db_path: str = DB_PATH) -> dict:
+    """Load stored audit + transformation data for a table from SQLite.
+
+    Returns dict with 'audit', 'transformations', and 'column_types' if found.
+    """
+    result = {"audit": {}, "transformations": [], "column_types": {}}
+    try:
+        conn = sqlite3.connect(db_path, timeout=10)
+        conn.execute("PRAGMA busy_timeout=10000")
+        row = conn.execute(
+            "SELECT audit_json, column_types_json, transformations_json "
+            "FROM preprocessing_metadata WHERE table_name = ?",
+            (table_name,),
+        ).fetchone()
+        if row:
+            result["audit"] = json.loads(row[0]) if row[0] else {}
+            result["column_types"] = json.loads(row[1]) if row[1] else {}
+            result["transformations"] = json.loads(row[2]) if row[2] else []
+
+        # Also load from transformation_log for step-by-step details
+        if not result["transformations"]:
+            tlog_rows = conn.execute(
+                "SELECT step_order, step_name, details FROM transformation_log "
+                "WHERE table_name = ? ORDER BY step_order",
+                (table_name,),
+            ).fetchall()
+            for trow in tlog_rows:
+                details = json.loads(trow[2]) if trow[2] else {}
+                result["transformations"].append({
+                    "step_order": trow[0],
+                    "step": trow[1],
+                    "details": details,
+                })
+        conn.close()
+    except Exception:
+        pass
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Query cache (dataset-change invalidation)
 # ---------------------------------------------------------------------------
 

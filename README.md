@@ -104,58 +104,40 @@ Open: http://localhost:8501
 
 ### End-to-end flow (fully autonomous)
 
-```text
-User
-  ||
-  || Upload Dataset / Ask Query
-  \/
-[Input Sanitization]
-  ||
-  \/
-[Dataset Check Layer]
-  ||------------------------------||
-  ||                              ||
-  || If Exists                    || If New Dataset
-  \/                              \/
-[Q&A Direct Flow]          [Data Understanding]
-  ||                              ||
-  ||                              \/
-  ||                     [AI-Guided Preprocessing Agent]
-  ||                              ||
-  ||                 ||-----------||-----------||
-  ||                 ||                       ||
-  ||                 \/                       \/
-  ||          [SQLite DB]        [Prompt Creation Agent]
-  ||                 ||                       ||
-  ||                 ||                       ||
-  ||-----------------||-----------||----------||
-                                \/
-                         [Query Cache Check]
-                                ||
-                     ||---------||---------||
-                     || Miss               || Hit
-                     \/                    \/
-                [SQL Agent]          [Return Cached]
-                     ||
-                     \/
-              [SQL Validation]
-              (tables, safety,
-               CTE collisions)
-                     ||
-                     \/
-                [SQLite DB]
-                     ||
-                     \/
-           [Result + Top Rows]
-                     ||
-                     \/
-          [Result Anomaly Detection]
-                     ||
-                     \/
-             [Analysis Agent]
-                     ||
-                     \/
-                   Output
+```mermaid
+flowchart TD
+    User([User])
+    User -- "Upload Dataset / Ask Query" --> Sanitization[Input Sanitization]
+    Sanitization --> DatasetCheck{Dataset Check Layer}
+    
+    DatasetCheck -- "If Exists" --> QA[Q&A Direct Flow]
+    DatasetCheck -- "If New Dataset" --> DataUnderstanding[Data Understanding]
+    
+    DataUnderstanding --> Preprocessing(AI-Guided Preprocessing Agent)
+    Preprocessing --> DB[(SQLite DB)]
+    Preprocessing --> PromptCreation(Prompt Creation Agent)
+    
+    QA --> CacheCheck{Query Cache Check}
+    DB --> CacheCheck
+    PromptCreation --> CacheCheck
+    
+    CacheCheck -- "Miss" --> SQLAgent(SQL Agent)
+    CacheCheck -- "Hit" --> ReturnCached[Return Cached]
+    
+    SQLAgent --> Validation[SQL Validation<br/>tables, safety, CTE collisions]
+    Validation --> DBExecute[(SQLite DB)]
+    
+    DBExecute --> Results[Result + Top Rows]
+    Results --> AnomalyDetect[Result Anomaly Detection]
+    AnomalyDetect --> AnalysisAgent(Analysis Agent)
+    
+    AnalysisAgent --> Output([Output])
+    ReturnCached --> Output
+    
+    style User fill:#4F46E5,stroke:#333,stroke-width:2px,color:#fff
+    style DB fill:#0ea5e9,stroke:#333,stroke-width:2px,color:#fff
+    style DBExecute fill:#0ea5e9,stroke:#333,stroke-width:2px,color:#fff
+    style Output fill:#10b981,stroke:#333,stroke-width:2px,color:#fff
 ```
 
 ### Agent roles (4-agent pipeline)
