@@ -86,7 +86,7 @@ st.set_page_config(
     page_title="AstraQuery",
     page_icon="📊",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="collapsed"
 )
 
 st.markdown("""
@@ -268,25 +268,6 @@ if not st.session_state.uploaded_table_name:
     except Exception:
         pass  # If auto-load fails, user can still upload manually
 
-# ---------------------------------------------------------------------------
-# Sidebar: Pipeline Health + Data Mode Selection
-# ---------------------------------------------------------------------------
-
-with st.sidebar:
-    st.markdown("## 🔧 Pipeline Control")
-
-    if st.button("🗑️ Clear Session DB (Reset)", help="Deletes the current session DB and resets the UI.", use_container_width=True):
-        # Explicitly delete the localized session file
-        try:
-            if os.path.exists(ACTIVE_DB_PATH): os.remove(ACTIVE_DB_PATH)
-            if os.path.exists(ACTIVE_DB_PATH + "-shm"): os.remove(ACTIVE_DB_PATH + "-shm")
-            if os.path.exists(ACTIVE_DB_PATH + "-wal"): os.remove(ACTIVE_DB_PATH + "-wal")
-        except Exception:
-            pass
-        
-        st.session_state.clear()
-        st.rerun()
-
 
 
 # ---------------------------------------------------------------------------
@@ -322,11 +303,18 @@ if st.session_state.mode == "upload":
 
         if st.button("📥 Load Default Sample Dataset", help="Load predefined sample datasets if you don't have your own data."):
             import glob
-            raw_dir = os.path.join(os.path.dirname(__file__), '..', 'Data', 'raw')
+            
+            # Robust path resolution: Automatically aligns whether app.py is inside /app or moved to the root directory
+            base_dir = os.path.dirname(os.path.abspath(__file__))
+            raw_dir_root = os.path.join(base_dir, 'Data', 'raw')
+            raw_dir_nested = os.path.abspath(os.path.join(base_dir, '..', 'Data', 'raw'))
+            
+            raw_dir = raw_dir_root if os.path.exists(raw_dir_root) else raw_dir_nested
             default_files = glob.glob(os.path.join(raw_dir, '*.*'))
             
             if not default_files:
-                st.error("No default datasets found in Data/raw/")
+                st.error(f"No default datasets found. Checked paths:\n1. `{raw_dir_root}`\n2. `{raw_dir_nested}`")
+                st.info("💡 Hint for Hugging Face: Make sure you explicitly uploaded the 'Data/raw' folder containing your default datasets to your repository!")
             else:
                 class MockUploadedFile:
                     def __init__(self, path):
