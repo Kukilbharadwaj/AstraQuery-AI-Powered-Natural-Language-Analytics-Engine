@@ -12,7 +12,9 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 from pipeline.health_analyzer import (
     DB_PATH,
     build_prompt_pack_for_schema,
+    check_pipeline_health,
     check_processed_table_in_sqlite,
+    get_all_registered_tables,
     get_four_agent_prompts,
     get_schema_payload,
     get_table_preview_after_preprocessing,
@@ -20,9 +22,11 @@ from pipeline.health_analyzer import (
     query_health_data,
 )
 
-# Initialize logging table
+# ---------------------------------------------------------------------------
+# Logging table
+# ---------------------------------------------------------------------------
+
 def init_logging_table():
-    
     try:
         conn = sqlite3.connect(DB_PATH)
         cursor = conn.cursor()
@@ -46,13 +50,14 @@ def init_logging_table():
     except Exception as e:
         print(f"Warning: Could not initialize logging table: {e}")
 
+
 def log_query(user_query, generated_sql, result_count, error_message, execution_time_ms, session_id):
     """Log query details to database"""
     try:
         conn = sqlite3.connect(DB_PATH)
         cursor = conn.cursor()
         cursor.execute('''
-            INSERT INTO app_logs 
+            INSERT INTO app_logs
             (timestamp, user_query, generated_sql, result_count, error_message, execution_time_ms, session_id)
             VALUES (?, ?, ?, ?, ?, ?, ?)
         ''', (
@@ -69,14 +74,17 @@ def log_query(user_query, generated_sql, result_count, error_message, execution_
     except Exception as e:
         print(f"Warning: Could not log query: {e}")
 
+
+# ---------------------------------------------------------------------------
 # Page configuration
+# ---------------------------------------------------------------------------
+
 st.set_page_config(
     page_title="Dynamic Data Analyzer",
     page_icon="📊",
     layout="wide",
-    initial_sidebar_state="collapsed"
+    initial_sidebar_state="expanded"
 )
-
 
 st.markdown("""
     <style>
@@ -109,7 +117,7 @@ st.markdown("""
         color: white;
         text-align: center;
     }
-    /* Expander styling - visible in all states */
+    /* Expander styling */
     div[data-testid="stExpander"] {
         background-color: #ffffff;
         border: 1px solid #e0e0e0;
@@ -119,7 +127,6 @@ st.markdown("""
         border-color: #1f77b4;
         box-shadow: 0 2px 4px rgba(0,0,0,0.1);
     }
-    /* Expander header - always visible */
     div[data-testid="stExpander"] summary {
         background-color: #f0f2f6;
         color: #0e1117 !important;
@@ -131,18 +138,16 @@ st.markdown("""
         background-color: #e6e9ef;
         color: #1f77b4 !important;
     }
-    /* Expander content - visible when open */
     div[data-testid="stExpander"] div[role="region"] {
         background-color: #ffffff;
         color: #0e1117;
         padding: 1rem;
     }
-    div[data-testid="stExpander"] p, 
+    div[data-testid="stExpander"] p,
     div[data-testid="stExpander"] span,
     div[data-testid="stExpander"] li {
         color: #0e1117 !important;
     }
-    /* SQL code block styling */
     div[data-testid="stExpander"] code {
         background-color: #f0f2f6 !important;
         color: #d73a49 !important;
@@ -150,7 +155,6 @@ st.markdown("""
     div[data-testid="stExpander"] pre {
         background-color: #f6f8fa !important;
     }
-    /* Dataframe styling in expanders */
     div[data-testid="stExpander"] [data-testid="stDataFrame"],
     div[data-testid="stExpander"] table {
         background-color: white;
@@ -163,17 +167,17 @@ st.markdown("""
     div[data-testid="stExpander"] table td {
         color: #0e1117 !important;
     }
+    .health-ok { color: #28a745; font-weight: 600; }
+    .health-warn { color: #ffc107; font-weight: 600; }
+    .health-bad { color: #dc3545; font-weight: 600; }
     </style>
 """, unsafe_allow_html=True)
 
-
-st.markdown('<h1 class="main-header">Dynamic Data Analyzer</h1>', unsafe_allow_html=True)
-st.markdown('<p class="sub-header">Upload multiple CSV/XLSX/XLSM files, generate schema-aware SQL, and receive domain-adaptive insights</p>', unsafe_allow_html=True)
-st.warning("⚠️ This analysis is AI-generated and may not be fully accurate. Please verify results before use.")
-
+# ---------------------------------------------------------------------------
+# Initialize
+# ---------------------------------------------------------------------------
 
 init_logging_table()
-
 
 if 'history' not in st.session_state:
     st.session_state.history = []
@@ -191,185 +195,304 @@ if 'prompt_pack' not in st.session_state:
     st.session_state.prompt_pack = None
 if 'four_agent_prompts' not in st.session_state:
     st.session_state.four_agent_prompts = {}
+if 'mode' not in st.session_state:
+    st.session_state.mode = "upload"
+# --- Auto-load existing tables on startup ---
+# If no tables are loaded yet but the DB has user tables, auto-load them
+if not st.session_state.uploaded_table_name:
+    try:
+        registered = get_all_registered_tables()
+        if registered:
+            table_names = [ds["table_name"] for ds in registered]
+            schema_payload = get_schema_payload(DB_PATH, allowed_tables=table_names)
+            st.session_state.uploaded_table_name = table_names
+            st.session_state.latest_schema_payload = schema_payload
+            st.session_state.latest_domain = schema_payload.get("domain", "general")
+            st.session_state.prompt_pack = build_prompt_pack_for_schema(
+                db_path=DB_PATH,
+                allowed_tables=table_names,
+            )
+            st.session_state.four_agent_prompts = get_four_agent_prompts(
+                prompt_pack=st.session_state.prompt_pack,
+                schema_payload=schema_payload,
+            )
+    except Exception:
+        pass  # If auto-load fails, user can still upload manually
 
+# ---------------------------------------------------------------------------
+# Sidebar: Pipeline Health + Data Mode Selection
+# ---------------------------------------------------------------------------
 
-with st.container():
-    st.markdown("### Upload Data Files")
-    uploaded_files = st.file_uploader(
-        "Choose CSV/XLSX/XLSM files",
-        type=["csv", "xlsx", "xlsm"],
-        accept_multiple_files=True,
-        help="Upload one or more files. Each file is stored as a separate SQLite table with metadata."
+with st.sidebar:
+    st.markdown("## 🔧 Pipeline Control")
+
+    # Health check
+    health = check_pipeline_health()
+    if health.get("healthy"):
+        st.success(f"✅ {health['summary']}")
+    elif health.get("functional"):
+        st.warning(f"⚠️ {health['summary']}")
+    else:
+        st.error(f"❌ {health['summary']}")
+
+    # Health details
+    with st.expander("Health Details", expanded=False):
+        for check in health.get("checks", []):
+            icon = "✅" if check["passed"] else "❌"
+            st.markdown(f"{icon} **{check['check']}**: {check['detail']}")
+
+    st.markdown("---")
+
+    # Mode selection
+    st.markdown("### 📂 Data Source")
+    mode = st.radio(
+        "Choose data mode:",
+        ["Upload New Data", "Query Existing Tables"],
+        index=0 if st.session_state.mode == "upload" else 1,
+        help="Upload new files or query datasets already in the database.",
     )
+    st.session_state.mode = "upload" if mode == "Upload New Data" else "existing"
 
-    if uploaded_files:
-        signature_source = "".join(
-            f"{f.name}:{hashlib.md5(f.getvalue()).hexdigest()}" for f in uploaded_files
-        )
-        file_signature = hashlib.md5(signature_source.encode("utf-8")).hexdigest()
-        if st.session_state.uploaded_file_signature != file_signature:
-            try:
-                result = ingest_and_register_files(uploaded_files, db_path=DB_PATH)
-                st.session_state.uploaded_table_name = result["tables"]
-                st.session_state.uploaded_file_signature = file_signature
-                schema_payload = get_schema_payload(DB_PATH)
+    # Show registered datasets
+    if st.session_state.mode == "existing":
+        registered = get_all_registered_tables()
+        if registered:
+            st.markdown("### 📋 Available Datasets")
+            for ds in registered:
+                st.markdown(f"- **{ds['table_name']}** ({ds['row_count']} rows)")
+                st.caption(f"  From: {ds['file_name']}")
+
+            if st.button("Load These Tables", use_container_width=True, type="primary"):
+                table_names = [ds["table_name"] for ds in registered]
+                st.session_state.uploaded_table_name = table_names
+                schema_payload = get_schema_payload(DB_PATH, allowed_tables=table_names)
                 st.session_state.latest_schema_payload = schema_payload
-                st.session_state.latest_domain = result.get("domain", "general")
+                st.session_state.latest_domain = schema_payload.get("domain", "general")
                 st.session_state.prompt_pack = build_prompt_pack_for_schema(
                     db_path=DB_PATH,
-                    allowed_tables=st.session_state.uploaded_table_name,
+                    allowed_tables=table_names,
                 )
                 st.session_state.four_agent_prompts = get_four_agent_prompts(
                     prompt_pack=st.session_state.prompt_pack,
                     schema_payload=schema_payload,
                 )
-
-                if result["tables"]:
-                    st.success(
-                        "Uploaded tables: " + ", ".join(result["tables"])
-                    )
-                if result["errors"]:
-                    for error_text in result["errors"]:
-                        st.warning(error_text)
-
-                if result.get("relationships"):
-                    st.info(
-                        f"Detected {len(result['relationships'])} possible inter-table relationship(s)."
-                    )
-            except Exception as e:
-                st.session_state.uploaded_table_name = []
-                st.error(f"Could not process uploaded files: {str(e)}")
-
-    if st.session_state.uploaded_table_name:
-        st.info(
-            "Active tables: " + ", ".join(st.session_state.uploaded_table_name)
-            + f" | Domain detected: {st.session_state.latest_domain}"
-        )
-
-        if st.session_state.latest_schema_payload:
-            with st.expander("Schema Metadata", expanded=False):
-                for table in st.session_state.latest_schema_payload.get("tables", []):
-                    st.markdown(f"**Table:** {table['table_name']} | **Rows:** {table['row_count']}")
-                    cols_df = pd.DataFrame(table.get("columns", []))
-                    if not cols_df.empty:
-                        st.dataframe(cols_df, use_container_width=True, hide_index=True)
-
-                    storage_status = check_processed_table_in_sqlite(table["table_name"], db_path=DB_PATH)
-                    if storage_status.get("stored"):
-                        st.success(
-                            f"Processed data is stored in SQLite. Rows: {storage_status.get('row_count', 0)}"
-                        )
-                    else:
-                        st.error("Processed data is not stored in SQLite for this table.")
-
-                    preview_df = get_table_preview_after_preprocessing(
-                        table_name=table["table_name"],
-                        db_path=DB_PATH,
-                        limit=10,
-                    )
-                    if not preview_df.empty:
-                        st.markdown("**Dataset Preview After Preprocessing**")
-                        st.dataframe(preview_df, use_container_width=True, hide_index=True)
-
-                    audit = table.get("audit") or {}
-                    if audit:
-                        st.markdown("**Initial Data Audit**")
-                        st.caption(
-                            f"Rows: {audit.get('row_count', 0)} | "
-                            f"Columns: {audit.get('column_count', 0)} | "
-                            f"Duplicate rows: {audit.get('duplicate_rows', 0)}"
-                        )
-                        missing_df = pd.DataFrame(audit.get("missing_values", []))
-                        if not missing_df.empty:
-                            st.dataframe(missing_df, use_container_width=True, hide_index=True)
-
-                    transforms = table.get("transformations") or []
-                    if transforms:
-                        st.markdown("**Preprocessing Transformations**")
-                        transform_df = pd.DataFrame(
-                            [
-                                {
-                                    "step_order": t.get("step_order"),
-                                    "step": t.get("step"),
-                                    "details": str(t.get("details", {})),
-                                }
-                                for t in transforms
-                            ]
-                        )
-                        st.dataframe(transform_df, use_container_width=True, hide_index=True)
-
-                    col_types = table.get("column_types") or {}
-                    if col_types:
-                        type_counts = {"categorical": 0, "numerical": 0, "datetime": 0}
-                        for _col, ctype in col_types.items():
-                            if ctype in type_counts:
-                                type_counts[ctype] += 1
-                        st.caption(
-                            "Final column types: "
-                            f"categorical={type_counts['categorical']}, "
-                            f"numerical={type_counts['numerical']}, "
-                            f"datetime={type_counts['datetime']}"
-                        )
-
-                rels = st.session_state.latest_schema_payload.get("relationships", [])
-                if rels:
-                    st.markdown("**Detected Relationships**")
-                    st.dataframe(pd.DataFrame(rels), use_container_width=True, hide_index=True)
-
-            with st.expander("All 4 Agent Prompts", expanded=False):
-                prompts = st.session_state.four_agent_prompts or {}
-                for agent_name, prompt_text in prompts.items():
-                    st.markdown(f"**{agent_name}**")
-                    st.code(prompt_text or "", language="text")
+                st.success(f"Loaded {len(table_names)} table(s)")
+                st.rerun()
+        else:
+            st.info("No datasets registered yet. Upload data first.")
 
     st.markdown("---")
-    st.markdown("### Ask a question about your uploaded data")
 
-   
-    st.info("Safe query environment: only read-only SELECT/WITH queries are allowed")
+    # Query history
+    if st.session_state.history:
+        st.markdown("### 📜 Query History")
+        for i, entry in enumerate(reversed(st.session_state.history[-10:])):
+            with st.expander(f"Q{len(st.session_state.history) - i}: {entry['query'][:40]}...", expanded=False):
+                st.markdown(f"**Query:** {entry['query']}")
+                if entry.get("result", {}).get("error"):
+                    st.error(entry["result"]["error"][:200])
+                elif entry.get("result", {}).get("results_df") is not None:
+                    st.caption(f"Rows: {len(entry['result']['results_df'])}")
 
-    # Example queries in an expander
-    with st.expander("Example Questions"):
-        col1, col2 = st.columns(2)
-        with col1:
-            st.markdown("""
-            - What are the top 10 customers by total revenue?
-            - Show month over month sales trend by region.
-            - Which products have the highest return rates?
-            """)
-        with col2:
-            st.markdown("""
-            - Which patients show unusual patterns in lab results?
-            - Compare category performance across uploaded tables.
-            - Summarize key correlations in this dataset.
-            """)
+# ---------------------------------------------------------------------------
+# Main content
+# ---------------------------------------------------------------------------
 
-    # Query input
-    user_query = st.text_area(
-        "Enter your question:",
-        placeholder="e.g., What is the average BMI of smokers?",
-        height=100,
-        label_visibility="collapsed"
+st.markdown('<h1 class="main-header">Dynamic Data Analyzer</h1>', unsafe_allow_html=True)
+st.markdown('<p class="sub-header">Upload CSV/XLSX/XLSM files, generate schema-aware SQL, and receive domain-adaptive insights</p>', unsafe_allow_html=True)
+st.warning("⚠️ This analysis is AI-generated and may not be fully accurate. Please verify results before use.")
+
+# ---------------------------------------------------------------------------
+# Upload section (only in upload mode)
+# ---------------------------------------------------------------------------
+
+if st.session_state.mode == "upload":
+    with st.container():
+        st.markdown("### 📤 Upload Data Files")
+        uploaded_files = st.file_uploader(
+            "Choose CSV/XLSX/XLSM files",
+            type=["csv", "xlsx", "xlsm"],
+            accept_multiple_files=True,
+            help="Upload one or more files. Each file is stored as a separate SQLite table with metadata."
+        )
+
+        if uploaded_files:
+            signature_source = "".join(
+                f"{f.name}:{hashlib.md5(f.getvalue()).hexdigest()}" for f in uploaded_files
+            )
+            file_signature = hashlib.md5(signature_source.encode("utf-8")).hexdigest()
+            if st.session_state.uploaded_file_signature != file_signature:
+                try:
+                    with st.spinner("Processing files... (AI-guided preprocessing)"):
+                        result = ingest_and_register_files(uploaded_files, db_path=DB_PATH)
+                    st.session_state.uploaded_table_name = result["tables"]
+                    st.session_state.uploaded_file_signature = file_signature
+                    schema_payload = get_schema_payload(DB_PATH)
+                    st.session_state.latest_schema_payload = schema_payload
+                    st.session_state.latest_domain = result.get("domain", "general")
+
+                    with st.spinner("Generating agent prompts..."):
+                        st.session_state.prompt_pack = build_prompt_pack_for_schema(
+                            db_path=DB_PATH,
+                            allowed_tables=st.session_state.uploaded_table_name,
+                        )
+                        st.session_state.four_agent_prompts = get_four_agent_prompts(
+                            prompt_pack=st.session_state.prompt_pack,
+                            schema_payload=schema_payload,
+                        )
+
+                    if result["tables"]:
+                        new_tables = [t for t in result["tables"] if t not in result.get("skipped", [])]
+                        skipped = result.get("skipped", [])
+                        if new_tables:
+                            st.success(f"✅ New tables ingested: {', '.join(new_tables)}")
+                        if skipped:
+                            st.info(f"♻️ Already registered (skipped re-ingestion): {', '.join(skipped)}")
+
+                    if result["errors"]:
+                        for error_text in result["errors"]:
+                            st.warning(error_text)
+
+                    if result.get("relationships"):
+                        st.info(
+                            f"🔗 Detected {len(result['relationships'])} possible inter-table relationship(s)."
+                        )
+                except Exception as e:
+                    st.session_state.uploaded_table_name = []
+                    st.error(f"Could not process uploaded files: {str(e)}")
+
+# ---------------------------------------------------------------------------
+# Active tables info + schema explorer
+# ---------------------------------------------------------------------------
+
+if st.session_state.uploaded_table_name:
+    st.info(
+        "📊 Active tables: " + ", ".join(st.session_state.uploaded_table_name)
+        + f" | Domain: **{st.session_state.latest_domain}**"
     )
 
-    # Analyze button
-    col1, col2, col3 = st.columns([1, 1, 1])
-    with col2:
-        analyze_button = st.button("Analyze", use_container_width=True, type="primary")
+    if st.session_state.latest_schema_payload:
+        with st.expander("📋 Schema Metadata", expanded=False):
+            for table in st.session_state.latest_schema_payload.get("tables", []):
+                st.markdown(f"**Table:** `{table['table_name']}` | **Rows:** {table['row_count']}")
+                cols_df = pd.DataFrame(table.get("columns", []))
+                if not cols_df.empty:
+                    st.dataframe(cols_df, use_container_width=True, hide_index=True)
 
+                storage_status = check_processed_table_in_sqlite(table["table_name"], db_path=DB_PATH)
+                if storage_status.get("stored"):
+                    st.success(
+                        f"✅ Stored in SQLite — {storage_status.get('row_count', 0)} rows"
+                    )
+                else:
+                    st.error("❌ Not found in SQLite")
+
+                preview_df = get_table_preview_after_preprocessing(
+                    table_name=table["table_name"],
+                    db_path=DB_PATH,
+                    limit=10,
+                )
+                if not preview_df.empty:
+                    st.markdown("**Preview (after preprocessing)**")
+                    st.dataframe(preview_df, use_container_width=True, hide_index=True)
+
+                audit = table.get("audit") or {}
+                if audit:
+                    st.markdown("**Initial Data Audit**")
+                    st.caption(
+                        f"Rows: {audit.get('row_count', 0)} | "
+                        f"Columns: {audit.get('column_count', 0)} | "
+                        f"Duplicates: {audit.get('duplicate_rows', 0)}"
+                    )
+                    missing_df = pd.DataFrame(audit.get("missing_values", []))
+                    if not missing_df.empty:
+                        st.dataframe(missing_df, use_container_width=True, hide_index=True)
+
+                transforms = table.get("transformations") or []
+                if transforms:
+                    st.markdown("**Preprocessing Transformations**")
+                    transform_df = pd.DataFrame([
+                        {
+                            "step_order": t.get("step_order"),
+                            "step": t.get("step"),
+                            "details": str(t.get("details", {})),
+                        }
+                        for t in transforms
+                    ])
+                    st.dataframe(transform_df, use_container_width=True, hide_index=True)
+
+                col_types = table.get("column_types") or {}
+                if col_types:
+                    type_counts = {"categorical": 0, "numerical": 0, "datetime": 0}
+                    for _col, ctype in col_types.items():
+                        if ctype in type_counts:
+                            type_counts[ctype] += 1
+                    st.caption(
+                        f"Column types: categorical={type_counts['categorical']}, "
+                        f"numerical={type_counts['numerical']}, "
+                        f"datetime={type_counts['datetime']}"
+                    )
+
+            rels = st.session_state.latest_schema_payload.get("relationships", [])
+            if rels:
+                st.markdown("**🔗 Detected Relationships**")
+                st.dataframe(pd.DataFrame(rels), use_container_width=True, hide_index=True)
+
+        with st.expander("🤖 All 4 Agent Prompts", expanded=False):
+            prompts = st.session_state.four_agent_prompts or {}
+            for agent_name, prompt_text in prompts.items():
+                st.markdown(f"**{agent_name}**")
+                st.code(prompt_text or "", language="text")
+
+# ---------------------------------------------------------------------------
+# Query section
+# ---------------------------------------------------------------------------
+
+st.markdown("---")
+st.markdown("### 🔍 Ask a question about your data")
+st.info("🛡️ Safe query environment: only read-only SELECT/WITH queries are allowed")
+
+with st.expander("💡 Example Questions"):
+    col1, col2 = st.columns(2)
+    with col1:
+        st.markdown("""
+        - What are the top 10 records by a numeric column?
+        - Show the average of a numeric metric grouped by category.
+        - Which categories have the highest counts?
+        """)
+    with col2:
+        st.markdown("""
+        - Compare metrics across different groups.
+        - Find records matching specific conditions.
+        - Summarize key statistics for the dataset.
+        """)
+
+user_query = st.text_area(
+    "Enter your question:",
+    placeholder="e.g., What is the average value grouped by category?",
+    height=100,
+    label_visibility="collapsed"
+)
+
+col1, col2, col3 = st.columns([1, 1, 1])
+with col2:
+    analyze_button = st.button("🚀 Analyze", use_container_width=True, type="primary")
+
+# ---------------------------------------------------------------------------
 # Process query
+# ---------------------------------------------------------------------------
+
 if analyze_button and user_query.strip():
     if not st.session_state.uploaded_table_name:
-        st.warning("Please upload at least one CSV, XLSX, or XLSM file first.")
+        st.warning("⚠️ Please upload data or load existing tables first.")
         st.stop()
 
-    with st.spinner("Analyzing your query..."):
+    with st.spinner("🔄 Analyzing your query (sanitize → prompt → SQL → validate → execute → analyze)..."):
         start_time = datetime.now()
         result = None
         error_msg = None
-        
+
         try:
-            # Run the analysis
             result = query_health_data(
                 user_query,
                 DB_PATH,
@@ -377,27 +500,37 @@ if analyze_button and user_query.strip():
                 prompt_pack_override=st.session_state.prompt_pack,
             )
 
-            # Check for errors (including safety errors)
             if result.get('error'):
                 error_msg = result['error']
-                st.error(result['error'])
+                st.error(f"⚠️ {result['error']}")
                 if 'Unsafe SQL' in result['error']:
-                    st.warning("Security notice: only read-only SQL is allowed.")
-                # Continue execution instead of returning
+                    st.warning("🛡️ Security notice: only read-only SQL is allowed.")
+                elif 'Input validation' in result['error']:
+                    st.warning("🛡️ Your input was blocked for safety reasons.")
 
-            # Display results
+            # --- Display results ---
             st.markdown("---")
-            st.markdown("### Results")
-            st.warning("⚠️ This analysis is AI-generated and may not be fully accurate. Please verify results before use.")
+            st.markdown("### 📊 Results")
+            st.warning("⚠️ AI-generated analysis — verify before operational use.")
 
             domain = result.get("domain", "general")
-            st.caption(f"Detected domain: {domain}")
+            from_cache = result.get("from_cache", False)
+            cache_indicator = " (cached)" if from_cache else ""
+            st.caption(f"Domain: {domain}{cache_indicator}")
 
-            # SQL Query in expander
-            with st.expander("Generated SQL Query", expanded=False):
+            # Validation warnings
+            validation_warnings = result.get("validation_warnings", [])
+            if validation_warnings:
+                with st.expander("⚠️ Data Quality Warnings", expanded=True):
+                    for warning in validation_warnings:
+                        st.warning(warning)
+
+            # SQL Query
+            with st.expander("🔧 Generated SQL Query", expanded=False):
                 st.code(result['sql_query'], language='sql')
 
-            with st.expander("Prompt Agent Output", expanded=False):
+            # Prompt details
+            with st.expander("🤖 Prompt Agent Output", expanded=False):
                 st.markdown("**Analysis Prompt**")
                 st.code(result.get("analysis_prompt", ""), language="text")
                 st.markdown("**SQL Prompt**")
@@ -405,50 +538,74 @@ if analyze_button and user_query.strip():
                 source = "upload-time cached prompt" if st.session_state.prompt_pack else "query-time generated prompt"
                 st.caption(f"Prompt source: {source}")
 
-            # Data Results
+            # Data results
             if result['results_df'] is not None and not result['results_df'].empty:
-                st.markdown("#### Data")
+                st.markdown("#### 📋 Data")
 
-                # Display dataframe
                 st.dataframe(
                     result['results_df'],
                     use_container_width=True,
                     hide_index=True
                 )
 
-                # Summary statistics if available
+                # Download button
+                csv_data = result['results_df'].to_csv(index=False)
+                st.download_button(
+                    label="📥 Download as CSV",
+                    data=csv_data,
+                    file_name=f"query_results_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+                    mime="text/csv",
+                )
+
+                # Summary statistics
                 numeric_cols = result['results_df'].select_dtypes(include=['number']).columns
                 if len(numeric_cols) > 0 and len(result['results_df']) > 1:
-                    with st.expander("Summary Statistics"):
+                    with st.expander("📈 Summary Statistics"):
                         st.dataframe(
                             result['results_df'][numeric_cols].describe(),
                             use_container_width=True
                         )
 
+            elif result.get('results_df') is not None and result['results_df'].empty:
+                st.markdown("#### 📋 Data")
+                st.info(
+                    "**No matching rows found.**\n\n"
+                    "The query executed successfully but returned no data. Try:\n"
+                    "- Broadening your search criteria\n"
+                    "- Checking available values in the Schema Metadata section\n"
+                    "- Rephrasing your question with different terms"
+                )
+
             # Insights
-            if result['insights']:
-                st.markdown("#### Analysis Insights")
+            if result.get('insights'):
+                st.markdown("#### 💡 Analysis Insights")
                 if domain == "healthcare":
-                    st.info("These are data observations only, not medical advice.")
+                    st.info("ℹ️ These are data observations only, not medical advice.")
+                elif domain == "finance":
+                    st.info("ℹ️ These are data observations only, not financial advice.")
                 st.markdown(result['insights'])
 
             # Add to history
             st.session_state.history.append({
                 'query': user_query,
-                'result': result
+                'result': {
+                    'error': result.get('error', ''),
+                    'sql_query': result.get('sql_query', ''),
+                    'results_df': result.get('results_df'),
+                    'domain': result.get('domain', ''),
+                }
             })
 
         except Exception as e:
             error_msg = str(e)
-            st.error(f"An error occurred: {str(e)}")
+            st.error(f"❌ An error occurred: {str(e)}")
             st.info("Try rephrasing your question or checking table metadata.")
-        
+
         finally:
-            # Log the query
             execution_time = (datetime.now() - start_time).total_seconds() * 1000
             result_count = len(result['results_df']) if result and result.get('results_df') is not None else 0
             generated_sql = result.get('sql_query', '') if result else ''
-            
+
             log_query(
                 user_query=user_query,
                 generated_sql=generated_sql,
@@ -459,11 +616,16 @@ if analyze_button and user_query.strip():
             )
 
 elif analyze_button:
-    st.warning("Please enter a question first.")
+    st.warning("⚠️ Please enter a question first.")
 
+# ---------------------------------------------------------------------------
 # Footer
+# ---------------------------------------------------------------------------
+
 st.markdown("---")
 st.markdown(
-    '<p style="text-align: center; color: #666; font-size: 0.9rem;">Powered by AI • Built with Streamlit</p>',
+    '<p style="text-align: center; color: #666; font-size: 0.9rem;">'
+    'Powered by AI Agents • Autonomous Pipeline • Built with Streamlit'
+    '</p>',
     unsafe_allow_html=True
 )

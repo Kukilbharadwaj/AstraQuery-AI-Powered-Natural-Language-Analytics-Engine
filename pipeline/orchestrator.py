@@ -1,6 +1,20 @@
+"""Pipeline orchestrator.
+
+Coordinates the end-to-end flow: dataset check → ingestion →
+preprocessing → prompt creation → SQL generation → validation →
+execution → result validation → insight generation.
+
+Includes dataset registry integration, query caching with
+dataset-change invalidation, parallel execution, and input
+sanitization.
+"""
+
+import hashlib
 import io
+import json
 import os
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 import pandas as pd
@@ -11,7 +25,17 @@ from pipeline.agents import (
     PromptCreationAgent,
     SQLGeneratorAgent,
 )
-from pipeline.config import DB_PATH, EXCLUDED_TABLES
+from pipeline.config import DB_PATH, EXCLUDED_TABLES, CACHE_ENABLED
+from pipeline.dataset_registry import (
+    compute_file_hash,
+    dataset_exists,
+    get_all_registered_tables,
+    invalidate_cache_for_table,
+    register_dataset,
+)
+from pipeline.input_sanitizer import sanitize_user_query
+from pipeline.pipeline_logger import get_pipeline_logger
+from pipeline.result_validator import validate_query_results
 from pipeline.schema_metadata import (
     detect_domain,
     dtype_label,
@@ -27,6 +51,94 @@ from pipeline.sql_validation import (
     validate_sql_tables,
 )
 
+logger = get_pipeline_logger("orchestrator")
+
+
+# ---------------------------------------------------------------------------
+# Query cache (dataset-change invalidation)
+# ---------------------------------------------------------------------------
+
+def _ensure_cache_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS query_cache (
+            cache_key TEXT PRIMARY KEY,
+            response_json TEXT NOT NULL,
+            schema_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.commit()
+
+
+def _cache_key(user_query: str, schema_hash: str) -> str:
+    raw = f"{user_query.strip().lower()}|{schema_hash}"
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _get_schema_hash(schema_payload: dict) -> str:
+    tables_sig = "|".join(
+        f"{t['table_name']}:{t['row_count']}:{len(t.get('columns', []))}"
+        for t in sorted(schema_payload.get("tables", []), key=lambda x: x["table_name"])
+    )
+    return hashlib.md5(tables_sig.encode()).hexdigest()
+
+
+def _get_cached(user_query: str, schema_payload: dict, db_path: str = DB_PATH) -> dict | None:
+    if not CACHE_ENABLED:
+        return None
+    try:
+        conn = sqlite3.connect(db_path)
+        _ensure_cache_table(conn)
+        s_hash = _get_schema_hash(schema_payload)
+        key = _cache_key(user_query, s_hash)
+        row = conn.execute("SELECT response_json FROM query_cache WHERE cache_key = ? AND schema_hash = ?", (key, s_hash)).fetchone()
+        conn.close()
+        if row:
+            logger.info("Cache HIT for query: '%s'", user_query[:60])
+            cached = json.loads(row[0])
+            # Reconstruct DataFrame from cached data
+            if cached.get("results_data"):
+                cached["results_df"] = pd.DataFrame(cached.pop("results_data"))
+            else:
+                cached["results_df"] = None
+            cached["from_cache"] = True
+            return cached
+    except Exception:
+        pass
+    return None
+
+
+def _set_cache(user_query: str, schema_payload: dict, result: dict, db_path: str = DB_PATH) -> None:
+    if not CACHE_ENABLED:
+        return
+    try:
+        conn = sqlite3.connect(db_path)
+        _ensure_cache_table(conn)
+        s_hash = _get_schema_hash(schema_payload)
+        key = _cache_key(user_query, s_hash)
+
+        # Serialize result (convert DataFrame to dict)
+        cacheable = {k: v for k, v in result.items() if k != "results_df" and k != "schema_payload"}
+        if result.get("results_df") is not None:
+            cacheable["results_data"] = result["results_df"].to_dict(orient="records")
+        else:
+            cacheable["results_data"] = None
+
+        conn.execute(
+            "INSERT OR REPLACE INTO query_cache (cache_key, response_json, schema_hash, created_at) VALUES (?, ?, ?, ?)",
+            (key, json.dumps(cacheable, default=str), s_hash, datetime.now().isoformat()),
+        )
+        conn.commit()
+        conn.close()
+    except Exception as exc:
+        logger.warning("Failed to write cache: %s", exc)
+
+
+# ---------------------------------------------------------------------------
+# Table name sanitization
+# ---------------------------------------------------------------------------
 
 def sanitize_table_name(file_name: str) -> str:
     base_name = os.path.splitext(file_name)[0].lower().strip()
@@ -38,16 +150,31 @@ def sanitize_table_name(file_name: str) -> str:
     return sanitized
 
 
+# ---------------------------------------------------------------------------
+# Ingestion with dataset registry
+# ---------------------------------------------------------------------------
+
 def ingest_and_register_files(uploaded_files, db_path: str = DB_PATH) -> dict:
+    """Ingest uploaded files with dataset check layer.
+
+    For each file:
+    - Compute file hash and check registry
+    - If exists → skip ingestion, reuse existing table
+    - If new → run full preprocessing pipeline and register
+
+    Returns dict with tables, errors, domain, relationships,
+    preprocessing_reports, and skipped (already-existing) info.
+    """
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
-    conn = sqlite3.connect(db_path)
-    ensure_metadata_tables(conn)
 
     preprocessing_agent = DataPreprocessingAgent()
 
     ingested_tables = []
+    skipped_tables = []
     preprocessing_reports = []
     errors = []
+    # Collect files to register AFTER conn is closed
+    pending_registrations = []
 
     for uploaded_file in uploaded_files:
         file_name = (uploaded_file.name or "").strip()
@@ -56,6 +183,20 @@ def ingest_and_register_files(uploaded_files, db_path: str = DB_PATH) -> dict:
 
         try:
             raw = uploaded_file.getvalue()
+
+            # --- Dataset Check Layer ---
+            file_hash = compute_file_hash(raw)
+            existing = dataset_exists(file_hash, db_path)
+            if existing:
+                logger.info(
+                    "Dataset '%s' already exists as table '%s' (%d rows), skipping ingestion",
+                    file_name, existing["table_name"], existing["row_count"],
+                )
+                skipped_tables.append(existing["table_name"])
+                ingested_tables.append(existing["table_name"])
+                continue
+
+            # --- Parse file ---
             is_csv = extension == ".csv" or "csv" in mime_type
             is_excel = extension in {".xlsx", ".xls", ".xlsm"} or any(
                 token in mime_type
@@ -77,64 +218,88 @@ def ingest_and_register_files(uploaded_files, db_path: str = DB_PATH) -> dict:
                 continue
 
             table_name = sanitize_table_name(file_name)
+
+            # --- Preprocessing (with AI-guided strategy) ---
+            logger.info("Processing new dataset '%s' → table '%s'", file_name, table_name)
             audit = preprocessing_agent.run_initial_data_audit(df=df, table_name=table_name)
             cleaned_df, final_metadata, transformations = preprocessing_agent.run_data_preprocessing(df=df, audit=audit)
 
-            cleaned_df.to_sql(table_name, conn, if_exists="replace", index=False)
-            preprocessing_agent.persist_preprocessing_logs(
-                conn=conn,
-                table_name=table_name,
-                audit=audit,
-                final_metadata=final_metadata,
-                transformations=transformations,
-            )
+            # --- Write to DB (open/close connection per file to avoid locks) ---
+            conn = sqlite3.connect(db_path, timeout=30)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=30000")
+            ensure_metadata_tables(conn)
+            try:
+                cleaned_df.to_sql(table_name, conn, if_exists="replace", index=False)
+                preprocessing_agent.persist_preprocessing_logs(
+                    conn=conn,
+                    table_name=table_name,
+                    audit=audit,
+                    final_metadata=final_metadata,
+                    transformations=transformations,
+                )
 
-            possible_pks = infer_possible_primary_keys(cleaned_df)
-            uploaded_at = datetime.now().isoformat()
-
-            conn.execute(
-                """
-                INSERT INTO table_metadata (
-                    table_name, source_file, row_count, uploaded_at, possible_primary_keys, domain_hint
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(table_name) DO UPDATE SET
-                    source_file=excluded.source_file,
-                    row_count=excluded.row_count,
-                    uploaded_at=excluded.uploaded_at,
-                    possible_primary_keys=excluded.possible_primary_keys,
-                    domain_hint=excluded.domain_hint
-                """,
-                (
-                    table_name,
-                    file_name,
-                    len(cleaned_df),
-                    uploaded_at,
-                    ",".join(possible_pks),
-                    "",
-                ),
-            )
-
-            conn.execute("DELETE FROM column_metadata WHERE table_name = ?", (table_name,))
-            for col in cleaned_df.columns:
-                series = cleaned_df[col]
-                sample_values = ", ".join(series.dropna().astype(str).head(5).tolist())
+                possible_pks = infer_possible_primary_keys(cleaned_df)
+                uploaded_at = datetime.now().isoformat()
                 conn.execute(
                     """
-                    INSERT INTO column_metadata (
-                        table_name, column_name, data_type, is_nullable,
-                        unique_values, sample_values, is_possible_pk
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO table_metadata (
+                        table_name, source_file, row_count, uploaded_at, possible_primary_keys, domain_hint
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(table_name) DO UPDATE SET
+                        source_file=excluded.source_file,
+                        row_count=excluded.row_count,
+                        uploaded_at=excluded.uploaded_at,
+                        possible_primary_keys=excluded.possible_primary_keys,
+                        domain_hint=excluded.domain_hint
                     """,
                     (
                         table_name,
-                        str(col),
-                        dtype_label(series),
-                        int(series.isnull().any()),
-                        int(series.nunique(dropna=True)),
-                        sample_values,
-                        int(col in possible_pks),
+                        file_name,
+                        len(cleaned_df),
+                        uploaded_at,
+                        ",".join(possible_pks),
+                        "",
                     ),
                 )
+
+                conn.execute("DELETE FROM column_metadata WHERE table_name = ?", (table_name,))
+                for col in cleaned_df.columns:
+                    series = cleaned_df[col]
+                    sample_values = ", ".join(series.dropna().astype(str).head(5).tolist())
+                    conn.execute(
+                        """
+                        INSERT INTO column_metadata (
+                            table_name, column_name, data_type, is_nullable,
+                            unique_values, sample_values, is_possible_pk
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            table_name,
+                            str(col),
+                            dtype_label(series),
+                            int(series.isnull().any()),
+                            int(series.nunique(dropna=True)),
+                            sample_values,
+                            int(col in possible_pks),
+                        ),
+                    )
+
+                conn.commit()
+            finally:
+                conn.close()  # Close BEFORE registry calls to avoid lock
+
+            # Register in dataset registry (opens its own connection)
+            register_dataset(
+                file_hash=file_hash,
+                file_name=file_name,
+                table_name=table_name,
+                row_count=len(cleaned_df),
+                db_path=db_path,
+            )
+
+            # Invalidate query cache since data changed
+            invalidate_cache_for_table(table_name, db_path)
 
             ingested_tables.append(table_name)
             preprocessing_reports.append(
@@ -151,26 +316,42 @@ def ingest_and_register_files(uploaded_files, db_path: str = DB_PATH) -> dict:
                 }
             )
         except Exception as exc:
+            logger.error("Failed to process '%s': %s", file_name, exc)
             errors.append(f"{file_name}: {exc}")
 
-    conn.commit()
+    # Final metadata pass (separate connection)
+    conn = sqlite3.connect(db_path, timeout=30)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=30000")
+    ensure_metadata_tables(conn)
+    try:
+        user_tables = get_available_user_tables(EXCLUDED_TABLES, db_path, conn=conn)
+        schema_payload = get_schema_payload(db_path, allowed_tables=user_tables, conn=conn)
+        domain = detect_domain(schema_payload)
+        conn.execute("UPDATE table_metadata SET domain_hint = ?", (domain,))
+        relationships = infer_relationships(conn, user_tables)
+        conn.commit()
+    finally:
+        conn.close()
 
-    user_tables = get_available_user_tables(EXCLUDED_TABLES, db_path, conn=conn)
-    schema_payload = get_schema_payload(db_path, allowed_tables=user_tables, conn=conn)
-    domain = detect_domain(schema_payload)
-
-    conn.execute("UPDATE table_metadata SET domain_hint = ?", (domain,))
-    relationships = infer_relationships(conn, user_tables)
-    conn.close()
+    logger.info(
+        "Ingestion complete: %d new, %d skipped, %d errors, domain='%s'",
+        len(ingested_tables) - len(skipped_tables), len(skipped_tables), len(errors), domain,
+    )
 
     return {
         "tables": ingested_tables,
+        "skipped": skipped_tables,
         "errors": errors,
         "domain": domain,
         "relationships": relationships,
         "preprocessing_reports": preprocessing_reports,
     }
 
+
+# ---------------------------------------------------------------------------
+# Prompt pack generation
+# ---------------------------------------------------------------------------
 
 def build_prompt_pack_for_schema(
     db_path: str = DB_PATH,
@@ -197,9 +378,11 @@ def get_four_agent_prompts(prompt_pack: dict, schema_payload: dict) -> dict:
         f"in uploaded tables only. Available tables: {available_tables}."
     )
     data_preprocessing_agent_prompt = (
-        "You are Data Preprocessing Agent. Perform deterministic preprocessing before downstream tasks: "
-        "audit missing values, detect column types, remove duplicates, impute missing values, encode categorical "
-        "features, optionally handle outliers, and log all transformations without dropping columns unless necessary."
+        "You are Data Preprocessing Agent. Perform AI-guided deterministic preprocessing: "
+        "audit missing values with severity-based imputation strategy (median for <10% missing, "
+        "mean for 10-50%, zero for >50%), detect column types, remove duplicates, handle outliers "
+        "via IQR clipping (skip binary columns), encode categorical features (one-hot for ≤6 unique, "
+        "label for >6), normalize numeric columns via z-score, and log all transformations."
     )
 
     return {
@@ -209,6 +392,10 @@ def get_four_agent_prompts(prompt_pack: dict, schema_payload: dict) -> dict:
         "Data Preprocessing Agent": data_preprocessing_agent_prompt,
     }
 
+
+# ---------------------------------------------------------------------------
+# Table preview & storage check
+# ---------------------------------------------------------------------------
 
 def get_table_preview_after_preprocessing(
     table_name: str,
@@ -245,12 +432,41 @@ def check_processed_table_in_sqlite(table_name: str, db_path: str = DB_PATH) -> 
         conn.close()
 
 
+# ---------------------------------------------------------------------------
+# Main query pipeline
+# ---------------------------------------------------------------------------
+
 def query_health_data(
     user_query: str,
     db_path: str = DB_PATH,
     allowed_tables: list[str] | None = None,
     prompt_pack_override: dict | None = None,
 ):
+    """Execute the full query pipeline: sanitize → schema → prompt →
+    SQL gen → validate → execute → result validate → analyze.
+
+    Returns a result dict with sql_query, results_df, insights, error,
+    and metadata.
+    """
+    logger.info("=== Pipeline START for query: '%s' ===", user_query[:80])
+
+    # --- Step 1: Input sanitization ---
+    sanitized = sanitize_user_query(user_query)
+    if not sanitized.is_valid:
+        logger.warning("Input rejected: %s", sanitized.rejection_reason)
+        return {
+            "user_query": user_query,
+            "sql_query": "",
+            "results_df": None,
+            "insights": "",
+            "error": f"Input validation failed: {sanitized.rejection_reason}",
+            "domain": "general",
+            "sql_prompt": "",
+            "analysis_prompt": "",
+        }
+    user_query = sanitized.sanitized_query
+
+    # --- Step 2: Schema retrieval ---
     schema_payload = get_schema_payload(db_path=db_path, allowed_tables=allowed_tables)
     if not schema_payload.get("tables"):
         return {
@@ -264,27 +480,33 @@ def query_health_data(
             "analysis_prompt": "",
         }
 
+    # --- Step 2b: Check cache ---
+    cached = _get_cached(user_query, schema_payload, db_path)
+    if cached:
+        logger.info("Returning cached result")
+        return cached
+
+    # --- Step 3: Prompt generation (ALWAYS fresh per query for accuracy) ---
     sql_agent = SQLGeneratorAgent()
     analysis_agent = InsightGeneratorAgent()
 
-    prompt_pack = prompt_pack_override or {}
-    if not prompt_pack:
-        prompt_agent = PromptCreationAgent()
-        prompt_pack = prompt_agent.generate(user_query=user_query, schema_payload=schema_payload)
-
+    # Always regenerate prompts with current user query + latest schema
+    # This ensures cross-table JOIN guidance and query-specific context are current
+    prompt_agent = PromptCreationAgent()
+    prompt_pack = prompt_agent.generate(user_query=user_query, schema_payload=schema_payload)
     prompt_pack.setdefault("domain", schema_payload.get("domain", "general"))
-    if not prompt_pack.get("sql_prompt") or not prompt_pack.get("analysis_prompt"):
-        prompt_agent = PromptCreationAgent()
-        prompt_pack = prompt_agent.generate(user_query=user_query, schema_payload=schema_payload)
 
+    # --- Step 4: SQL generation ---
     sql_query = sql_agent.generate_sql(
         user_query=user_query,
         sql_prompt=prompt_pack["sql_prompt"],
         schema_payload=schema_payload,
     )
 
+    # --- Step 5: SQL validation (tables) ---
     valid_tables, invalid_tables, available_tables = validate_sql_tables(sql_query, schema_payload)
     if not valid_tables and sql_agent.llm is not None:
+        logger.warning("SQL referenced invalid tables: %s, requesting repair", invalid_tables)
         repair_prompt = (
             "Regenerate the SQL using only allowed tables. "
             f"Invalid referenced tables: {', '.join(sorted(invalid_tables))}. "
@@ -296,8 +518,10 @@ def query_health_data(
             schema_payload=schema_payload,
         )
 
+    # --- Step 5b: CTE collision check ---
     collisions = find_cte_table_collisions(sql_query, schema_payload)
     if collisions and sql_agent.llm is not None:
+        logger.warning("CTE collisions detected: %s, requesting repair", collisions)
         collision_prompt = (
             "Regenerate SQL and rename CTEs so they do not match physical table names. "
             f"Colliding CTE names: {', '.join(sorted(collisions))}."
@@ -308,19 +532,22 @@ def query_health_data(
             schema_payload=schema_payload,
         )
 
+    # --- Final table+CTE validation ---
     valid_tables, invalid_tables, available_tables = validate_sql_tables(sql_query, schema_payload)
     if not valid_tables:
+        error_msg = (
+            "Generated SQL referenced unknown table(s): "
+            f"{', '.join(sorted(invalid_tables))}. "
+            "Please rephrase using uploaded tables only. "
+            f"Available tables: {', '.join(sorted(available_tables))}"
+        )
+        logger.error(error_msg)
         return {
             "user_query": user_query,
             "sql_query": sql_query,
             "results_df": None,
             "insights": "",
-            "error": (
-                "Generated SQL referenced unknown table(s): "
-                f"{', '.join(sorted(invalid_tables))}. "
-                "Please rephrase using uploaded tables only. "
-                f"Available tables: {', '.join(sorted(available_tables))}"
-            ),
+            "error": error_msg,
             "domain": prompt_pack["domain"],
             "sql_prompt": prompt_pack["sql_prompt"],
             "analysis_prompt": prompt_pack["analysis_prompt"],
@@ -328,21 +555,25 @@ def query_health_data(
 
     collisions = find_cte_table_collisions(sql_query, schema_payload)
     if collisions:
+        error_msg = (
+            "Generated SQL used CTE name(s) identical to table name(s), causing circular reference risk: "
+            f"{', '.join(sorted(collisions))}."
+        )
+        logger.error(error_msg)
         return {
             "user_query": user_query,
             "sql_query": sql_query,
             "results_df": None,
             "insights": "",
-            "error": (
-                "Generated SQL used CTE name(s) identical to table name(s), causing circular reference risk: "
-                f"{', '.join(sorted(collisions))}."
-            ),
+            "error": error_msg,
             "domain": prompt_pack["domain"],
             "sql_prompt": prompt_pack["sql_prompt"],
             "analysis_prompt": prompt_pack["analysis_prompt"],
         }
 
+    # --- Step 6: Safety check ---
     if not is_safe_readonly_sql(sql_query):
+        logger.error("Unsafe SQL detected, blocking execution")
         return {
             "user_query": user_query,
             "sql_query": sql_query,
@@ -354,9 +585,11 @@ def query_health_data(
             "analysis_prompt": prompt_pack["analysis_prompt"],
         }
 
+    # --- Step 7: SQL execution with retry on failure ---
     try:
         results_df = sql_agent.execute(db_path=db_path, sql_query=sql_query)
     except Exception as exc:
+        logger.warning("SQL execution failed: %s, attempting repair", exc)
         repaired_sql = ""
         if sql_agent.llm is not None:
             retry_user_query = (
@@ -365,7 +598,8 @@ def query_health_data(
                 f"Failed SQL: {sql_query}\n"
                 f"Execution error: {exc}\n"
                 "Important: fix aggregate usage with proper GROUP BY when using COUNT/SUM/AVG/MIN/MAX with non-aggregated columns.\n"
-                "Important: do NOT reuse physical table names as CTE names."
+                "Important: do NOT reuse physical table names as CTE names.\n"
+                "Important: use ONLY columns that exist in the schema."
             )
             repaired_sql = sql_agent.generate_sql(
                 user_query=retry_user_query,
@@ -406,6 +640,7 @@ def query_health_data(
                 results_df = sql_agent.execute(db_path=db_path, sql_query=repaired_sql)
                 sql_query = repaired_sql
             except Exception as retry_exc:
+                logger.error("Retry SQL also failed: %s", retry_exc)
                 return {
                     "user_query": user_query,
                     "sql_query": repaired_sql,
@@ -428,15 +663,45 @@ def query_health_data(
                 "analysis_prompt": prompt_pack["analysis_prompt"],
             }
 
+    # --- Step 8: Result anomaly detection ---
+    validation = validate_query_results(results_df, user_query, sql_query)
+    if not validation.is_valid and (results_df is None or results_df.empty):
+        logger.info("Result validation: no data returned")
+        insights = (
+            "**No Data Found**\n\n"
+            "The query executed successfully but returned no matching rows.\n\n"
+            f"{validation.info_context}\n\n"
+            "Suggestions:\n"
+            "- Try broadening your search criteria\n"
+            "- Check available column value ranges in the Schema Metadata\n"
+            "- Rephrase the question with different terms"
+        )
+        result = {
+            "user_query": user_query,
+            "sql_query": sql_query,
+            "results_df": results_df,
+            "insights": insights,
+            "error": "",
+            "domain": prompt_pack["domain"],
+            "sql_prompt": prompt_pack["sql_prompt"],
+            "analysis_prompt": prompt_pack["analysis_prompt"],
+            "schema_payload": schema_payload,
+            "prompt_agent_ran": prompt_pack_override is None,
+            "validation_warnings": validation.warnings,
+        }
+        return result
+
+    # --- Step 9: Insight generation (with validation context) ---
     insights = analysis_agent.analyze(
         user_query=user_query,
         sql_query=sql_query,
         df=results_df,
         domain=prompt_pack["domain"],
         analysis_prompt=prompt_pack["analysis_prompt"],
+        validation_context=validation.info_context,
     )
 
-    return {
+    result = {
         "user_query": user_query,
         "sql_query": sql_query,
         "results_df": results_df,
@@ -447,4 +712,11 @@ def query_health_data(
         "analysis_prompt": prompt_pack["analysis_prompt"],
         "schema_payload": schema_payload,
         "prompt_agent_ran": prompt_pack_override is None,
+        "validation_warnings": validation.warnings,
     }
+
+    # Cache the result (invalidates on dataset change)
+    _set_cache(user_query, schema_payload, result, db_path)
+
+    logger.info("=== Pipeline COMPLETE ===")
+    return result

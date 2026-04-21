@@ -7,8 +7,12 @@
 
 import sys
 import json
+import os
 import pandas as pd
 from datetime import datetime
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+
 from evaluation_framework import (
     PipelineEvaluator,
     run_quick_evaluation,
@@ -75,7 +79,7 @@ def main():
     
     # Print header
     print("\n" + "="*70)
-    print("HEALTH DATA ANALYSIS PIPELINE EVALUATION")
+    print("DATA ANALYSIS PIPELINE EVALUATION")
     print("="*70)
     print(f"Mode: {mode.upper()}")
     if save_results:

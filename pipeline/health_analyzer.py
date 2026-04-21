@@ -21,6 +21,9 @@ from pipeline.schema_metadata import (
     get_schema_payload as _get_schema_payload,
     schema_context_from_payload,
 )
+from pipeline.dataset_registry import get_all_registered_tables
+from pipeline.health_check import check_pipeline_health
+from pipeline.input_sanitizer import sanitize_user_query
 
 
 def get_available_user_tables(db_path: str = DB_PATH, conn=None) -> list[str]:
@@ -49,4 +52,7 @@ __all__ = [
     "get_table_preview_after_preprocessing",
     "check_processed_table_in_sqlite",
     "query_health_data",
+    "get_all_registered_tables",
+    "check_pipeline_health",
+    "sanitize_user_query",
 ]

@@ -1,3 +1,9 @@
+"""SQL safety validation and table reference checking.
+
+Blocks destructive SQL, validates table references against the schema,
+detects CTE collisions, and prevents SQLite-specific attack vectors.
+"""
+
 import re
 
 
@@ -13,13 +19,34 @@ FORBIDDEN_KEYWORDS = [
     "ATTACH",
     "DETACH",
     "PRAGMA",
+    "REINDEX",
+    "VACUUM",
+]
+
+# SQLite-specific dangerous functions
+FORBIDDEN_FUNCTIONS = [
+    r"\bload_extension\s*\(",
+    r"\bwritefile\s*\(",
+    r"\breadfile\s*\(",
+    r"\bfts3_tokenizer\s*\(",
+    r"\bchar\s*\(\s*0",           # null-byte injection
+    r"\bzeroblob\s*\(",
+    r"\brandomblob\s*\(",
+]
+
+# Patterns that indicate subquery-based data exfiltration
+EXFILTRATION_PATTERNS = [
+    r"(?i)\binto\s+outfile\b",
+    r"(?i)\binto\s+dumpfile\b",
+    r"(?i)\bload\s+data\b",
+    r"(?i)\bunion\s+select\s+.*\bfrom\s+sqlite_master\b",
 ]
 
 
 def extract_referenced_tables(sql_query: str) -> set[str]:
     refs: set[str] = set()
     query = sql_query or ""
-    pattern = re.compile(r"(?is)\b(?:from|join)\s+([\"\[]?[a-zA-Z_][\w$]*[\"\]]?)")
+    pattern = re.compile(r"(?is)\b(?:from|join)\s+([\"'\[]?[a-zA-Z_][\w$]*[\"'\]]?)")
     for match in pattern.finditer(query):
         token = match.group(1)
         tail = query[match.end():]
@@ -32,7 +59,7 @@ def extract_referenced_tables(sql_query: str) -> set[str]:
         if next_non_space == "(":
             continue
 
-        cleaned = token.strip().strip('"').strip("[").strip("]")
+        cleaned = token.strip().strip('"').strip("'").strip("[").strip("]")
         if cleaned:
             refs.add(cleaned)
     return refs
@@ -67,12 +94,46 @@ def find_cte_table_collisions(sql_query: str, schema_payload: dict) -> set[str]:
 
 
 def is_safe_readonly_sql(sql_query: str) -> bool:
-    cleaned = sql_query.strip().strip(";")
-    upper = cleaned.upper()
-    if ";" in cleaned:
+    """Check if a SQL query is safe for read-only execution.
+
+    Returns ``False`` for destructive statements, multi-statement
+    queries, forbidden functions, and exfiltration patterns.
+    """
+    if not sql_query or not sql_query.strip():
         return False
+
+    cleaned = sql_query.strip().rstrip(";").strip()
+    upper = cleaned.upper()
+
+    # Multi-statement check (allow semicolons inside strings)
+    stripped_strings = re.sub(r"'[^']*'", "", cleaned)
+    stripped_strings = re.sub(r'"[^"]*"', "", stripped_strings)
+    if ";" in stripped_strings:
+        return False
+
+    # Must start with SELECT or WITH
     if not (upper.startswith("SELECT") or upper.startswith("WITH")):
         return False
-    if any(keyword in upper for keyword in FORBIDDEN_KEYWORDS):
-        return False
+
+    # Forbidden keywords (word-boundary aware)
+    for keyword in FORBIDDEN_KEYWORDS:
+        if re.search(rf"\b{keyword}\b", upper):
+            return False
+
+    # Forbidden functions
+    for func_pattern in FORBIDDEN_FUNCTIONS:
+        if re.search(func_pattern, cleaned, re.IGNORECASE):
+            return False
+
+    # Exfiltration patterns
+    for exfil_pattern in EXFILTRATION_PATTERNS:
+        if re.search(exfil_pattern, cleaned):
+            return False
+
+    # Block access to internal SQLite tables
+    internal_tables = ["sqlite_master", "sqlite_temp_master", "sqlite_sequence"]
+    for tbl in internal_tables:
+        if re.search(rf"\b{tbl}\b", cleaned, re.IGNORECASE):
+            return False
+
     return True
