@@ -1,238 +1,275 @@
-# Dynamic Data Analyzer
+# Astra Query — AI-Native Data Analytics Engine
 
-AI-assisted analytics app for uploaded CSV/XLSX/XLSM datasets.
+Astra Query is an AI-powered analytics system that enables users to query structured datasets using natural language. It leverages a multi-agent LLM pipeline to automate preprocessing, SQL generation, validation, and insight generation — delivering end-to-end conversational analytics using Streamlit.
 
-The system performs AI-guided preprocessing during ingestion, stores cleaned data in SQLite, generates schema-aware SQL, executes safe read-only queries, validates results, and produces analytical insights — all fully autonomous with no human intervention.
+---
 
-## What This Project Does
+## 🚀 Overview
 
-- Upload one or more files from the UI or query existing tables directly.
-- Dataset Check Layer: skip re-ingestion for previously uploaded datasets.
-- Run AI-guided data audit and preprocessing automatically.
-- Persist cleaned tables and metadata to SQLite.
-- Build schema-grounded prompts for a 4-agent pipeline.
-- Convert natural language questions to safe SQLite queries.
-- Validate results for anomalies before analysis.
-- Execute query and generate insight text from results.
-- Show preprocessing preview, transformations, and prompt details in UI.
-- Query result caching with dataset-change invalidation.
+Astra Query converts raw datasets into actionable insights through a fully autonomous workflow:
 
-## Current Project Structure
+- Upload datasets or select existing datasets
+- Perform AI-guided preprocessing automatically
+- Convert natural language queries into SQL
+- Validate queries and results
+- Generate structured insights without manual intervention
 
-```text
-Finance_data_analysis/
-|- app/
-|  |- app.py                                # Streamlit UI with health check + dual mode
-|- pipeline/
-|  |- config.py                             # Centralized constants + env overrides
-|  |- llm_client.py                         # Groq LLM factory with retry + timeout
-|  |- orchestrator.py                       # Main workflow (dataset check → analysis)
-|  |- health_analyzer.py                    # Compatibility facade
-|  |- schema_metadata.py                    # Metadata + schema utilities
-|  |- sql_validation.py                     # SQL safety (hardened)
-|  |- dataset_registry.py                   # Persistent dataset fingerprinting
-|  |- input_sanitizer.py                    # Query validation + prompt injection blocking
-|  |- result_validator.py                   # Result anomaly detection
-|  |- resilience.py                         # Retry, timeout, circuit breaker
-|  |- pipeline_logger.py                    # Structured logging (console + SQLite)
-|  |- health_check.py                       # Pipeline readiness validation
-|  |- agents/
-|  |  |- __init__.py
-|  |  |- sql_generator_agent.py             # SQL generation with strict parsing
-|  |  |- insight_generator_agent.py         # Analysis with anti-SQL enforcement
-|  |  |- prompt_creation_agent.py           # Schema-grounded prompt engineering
-|  |  |- data_preprocessing_agent.py        # AI-guided preprocessing
-|  |- __init__.py
-|- evaluation/
-|  |- evaluation_framework.py
-|  |- run_evaluation.py
-|  |- __init__.py
-|- tests/
-|  |- smoke_test.py                         # Import verification
-|- Data/
-|  |- dynamic_data.db
-|  |- raw/
-|- requirements.txt
-|- README.md
-|- .env
-```
+---
 
-## Setup and Run
+## ✨ Key Features
 
-### 1. Create and activate environment
+- Upload CSV / XLSX / XLSM datasets or use default datasets
+- AI-guided preprocessing (missing values, encoding, normalization)
+- Automatic schema detection and metadata storage
+- Natural language → SQL conversion
+- SQL validation and safety enforcement (read-only)
+- Query caching with dataset-aware invalidation
+- Result anomaly detection
+- Automated insight generation
+- Fully autonomous multi-agent pipeline
+- Streamlit-based interactive UI
 
-Windows PowerShell:
-
-```powershell
-python -m venv env
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned
-& env\Scripts\Activate.ps1
-```
-
-Linux/macOS:
-
-```bash
-python -m venv env
-source env/bin/activate
-```
-
-### 2. Install dependencies
-
-```bash
-pip install -r requirements.txt
-```
-
-### 3. (Optional) Configure LLM key
-
-Create/update .env with:
-
-```env
-GROQ_API_KEY=your_actual_api_key_here
-```
-
-If GROQ_API_KEY is missing, fallback behavior is used for SQL/analysis messaging.
-
-### 4. Run Streamlit app
-
-```bash
-streamlit run app/app.py
-```
-
-Open: http://localhost:8501
-
-## Pipeline Architecture
-
-### End-to-end flow (fully autonomous)
+---
 
 ```mermaid
 flowchart TD
     User([User])
-    User -- "Upload Dataset / Ask Query" --> Sanitization[Input Sanitization]
-    Sanitization --> DatasetCheck{Dataset Check Layer}
-    
-    DatasetCheck -- "If Exists" --> QA[Q&A Direct Flow]
-    DatasetCheck -- "If New Dataset" --> DataUnderstanding[Data Understanding]
-    
-    DataUnderstanding --> Preprocessing(AI-Guided Preprocessing Agent)
+    User -->|Upload Dataset / Select Default| Sanitization[Input Sanitization]
+
+    Sanitization --> Preprocessing[AI-Guided Preprocessing Agent]
+
     Preprocessing --> DB[(SQLite DB)]
-    Preprocessing --> PromptCreation(Prompt Creation Agent)
-    
-    QA --> CacheCheck{Query Cache Check}
-    DB --> CacheCheck
+    Preprocessing --> PromptCreation[Prompt Creation Agent]
+
+    DB --> CacheCheck{Query Cache Check}
     PromptCreation --> CacheCheck
-    
-    CacheCheck -- "Miss" --> SQLAgent(SQL Agent)
-    CacheCheck -- "Hit" --> ReturnCached[Return Cached]
-    
-    SQLAgent --> Validation[SQL Validation<br/>tables, safety, CTE collisions]
+
+    CacheCheck -->|Miss| SQLAgent[SQL Agent]
+    CacheCheck -->|Hit| ReturnCached[Return Cached]
+
+    SQLAgent --> Validation[SQL Validation tables, safety, CTE collisions]
     Validation --> DBExecute[(SQLite DB)]
-    
+
     DBExecute --> Results[Result + Top Rows]
     Results --> AnomalyDetect[Result Anomaly Detection]
-    AnomalyDetect --> AnalysisAgent(Analysis Agent)
-    
+    AnomalyDetect --> AnalysisAgent[Analysis Agent]
+
     AnalysisAgent --> Output([Output])
     ReturnCached --> Output
-    
+
     style User fill:#4F46E5,stroke:#333,stroke-width:2px,color:#fff
     style DB fill:#0ea5e9,stroke:#333,stroke-width:2px,color:#fff
     style DBExecute fill:#0ea5e9,stroke:#333,stroke-width:2px,color:#fff
     style Output fill:#10b981,stroke:#333,stroke-width:2px,color:#fff
 ```
+## ⚙️ How It Works
 
-### Agent roles (4-agent pipeline)
+1. User uploads dataset or selects an existing dataset  
+2. Input is sanitized to prevent prompt injection  
+3. AI preprocessing agent cleans and transforms data  
+4. Cleaned data is stored in SQLite  
+5. Prompt creation agent builds schema-aware prompts  
+6. Query cache is checked  
+7. On cache miss:
+   - SQL agent generates query  
+   - SQL validation ensures safety  
+   - Query executes on SQLite  
+8. Results are validated for anomalies  
+9. Analysis agent generates insights  
+10. Output is returned to user  
 
-1. **Data Preprocessing Agent**
-   - AI-guided strategy: LLM analyzes audit report and recommends optimal preprocessing
-   - Missing value handling: median (<10%), mean (10-50%), zero (>50%)
-   - Duplicate removal, outlier handling (IQR, skips binary columns)
-   - Categorical encoding (one-hot ≤6 unique, label >6, skip high-cardinality)
-   - Numeric normalization (z-score, skip binary columns)
+---
 
-2. **Prompt Creation Agent**
-   - Input: full schema with column details + samples, inferred domain, user query
-   - Output: schema-grounded SQL prompt and domain-adaptive analysis prompt
-   - Merges AI-generated guidance with strict deterministic base prompts
+## 🤖 Multi-Agent Pipeline
 
-3. **SQL Generator Agent**
-   - Input: user question + schema-grounded SQL prompt + column-level guardrails
-   - Output: single safe SQLite SELECT/WITH query
-   - Advanced output parsing: handles markdown fences, trailing explanations, SQL comments
-   - Read-only DB connection (URI mode)
+### 1. Data Preprocessing Agent
+- AI-driven preprocessing strategy
+- Missing value handling
+- Duplicate removal
+- Outlier detection (IQR)
+- Encoding (one-hot / label)
+- Normalization (z-score)
 
-4. **Insight Generator Agent**
-   - Input: query results + statistics + categorical distributions + validation context
-   - Output: structured analysis with cited numbers and domain-specific guidance
-   - Two-pass anti-SQL enforcement with deterministic fallback
+---
 
-### Security & Validation Layers
+### 2. Prompt Creation Agent
+- Builds schema-aware prompts using:
+  - Column metadata
+  - Sample values
+- Generates SQL + analysis prompts
 
-- **Input sanitization**: max length, prompt injection detection, SQL keyword blocking
-- **SQL safety**: word-boundary keyword blocking, forbidden functions (load_extension, etc.), exfiltration patterns, internal table access prevention
-- **Table validation**: all referenced tables must exist in schema
-- **CTE collision detection**: CTE names must differ from physical tables
-- **Result anomaly detection**: empty results, excessive rows, all-NULL columns, outliers
-- **Read-only execution**: URI-mode connections
+---
 
-### Resilience Features
+### 3. SQL Generator Agent
+- Converts natural language → SQL
+- Ensures safe, valid SQLite queries
+- Handles formatting and parsing issues
 
-- **Retry with backoff**: configurable retries for all LLM calls
-- **Timeout protection**: wall-clock timeout on LLM invocations
-- **Circuit breaker**: auto-opens after consecutive failures, auto-recovers after cooldown
-- **Graceful fallback**: deterministic outputs when LLM unavailable
+---
 
-### Data Persistence (SQLite)
+### 4. Insight Generator Agent
+- Produces structured insights from results
+- Includes summaries and contextual explanations
+- Prevents unsafe or irrelevant outputs
 
-Main DB: `Data/dynamic_data.db`
+---
 
-| Table | Purpose |
-|-------|---------|
-| User data tables | One per uploaded file (cleaned) |
-| table_metadata | Table-level metadata |
-| column_metadata | Column-level metadata with samples |
-| relationship_metadata | Inferred inter-table relationships |
-| preprocessing_metadata | Audit + transformation records |
-| transformation_log | Step-by-step preprocessing trace |
-| dataset_registry | File hash → table mapping (dedup) |
-| query_cache | Cached query results (invalidated on data change) |
-| pipeline_logs | Structured agent execution logs |
-| app_logs | User query history |
+## 🔐 Security & Validation
 
-## Evaluation
+- Input sanitization (prompt injection protection)
+- SQL keyword filtering
+- Read-only queries only (SELECT/WITH)
+- Table validation
+- CTE collision prevention
+- Result anomaly detection:
+  - Empty results
+  - All-null columns
+  - Outliers
+  - Excess rows
 
-Run from repository root.
+---
 
-Quick mode:
-```bash
+## ⚡ Performance & Reliability
+
+- Query caching with intelligent invalidation
+- Retry with backoff for LLM calls
+- Timeout protection
+- Circuit breaker for failures
+- Graceful fallback when LLM unavailable
+
+---
+
+## 🗄️ Data Storage
+
+Database: Data/dynamic_data.db
+
+- Cleaned dataset tables
+- Metadata tables
+- Query cache
+- Logs and tracking tables
+
+---
+
+## 📁 Project Structure
+
+```text
+Finance_data_analysis/
+├── app/
+│   └── app.py
+├── pipeline/
+│   ├── orchestrator.py
+│   ├── llm_client.py
+│   ├── config.py
+│   ├── input_sanitizer.py
+│   ├── sql_validation.py
+│   ├── result_validator.py
+│   ├── schema_metadata.py
+│   ├── dataset_registry.py
+│   ├── resilience.py
+│   ├── pipeline_logger.py
+│   └── agents/
+│       ├── data_preprocessing_agent.py
+│       ├── prompt_creation_agent.py
+│       ├── sql_generator_agent.py
+│       └── insight_generator_agent.py
+├── evaluation/
+├── tests/
+├── Data/
+├── requirements.txt
+└── README.md
+```
+---
+
+## 🛠️ Setup
+
+### 1. Create Virtual Environment
+
+\`\`\`bash
+python -m venv env
+source env/bin/activate
+\`\`\`
+
+Windows:
+
+\`\`\`bash
+env\Scripts\activate
+\`\`\`
+
+---
+
+### 2. Install Dependencies
+
+\`\`\`bash
+pip install -r requirements.txt
+\`\`\`
+
+---
+
+### 3. Configure API Key (Optional)
+
+Create a .env file:
+
+\`\`\`
+GROQ_API_KEY=your_api_key_here
+\`\`\`
+
+---
+
+### 4. Run Application
+
+\`\`\`bash
+streamlit run app/app.py
+\`\`\`
+
+Open: http://localhost:8501
+
+---
+
+## 📊 Evaluation
+
+\`\`\`bash
 python evaluation/run_evaluation.py
-```
+\`\`\`
 
-Full mode:
-```bash
-python evaluation/run_evaluation.py full
-```
+---
 
-Full mode + save CSV/JSON reports:
-```bash
-python evaluation/run_evaluation.py save
-```
+## ⚙️ Configuration
 
-## Configuration
+Located in pipeline/config.py
 
-All settings in `pipeline/config.py`, overridable via environment variables:
+- LLM Model
+- Retry count
+- Timeout
+- Cache settings
 
-| Setting | Default | Env Var |
-|---------|---------|---------|
-| LLM Model | llama-3.1-8b-instant | LLM_MODEL |
-| LLM Retry Count | 3 | LLM_RETRY_COUNT |
-| LLM Timeout | 45s | LLM_TIMEOUT_SECONDS |
-| SQL Timeout | 30s | SQL_EXECUTION_TIMEOUT |
-| Query Cache | enabled | CACHE_ENABLED |
+---
 
-## Notes
+## ⚠️ Disclaimer
 
-- Fully autonomous AI pipeline — no human intervention required.
-- Only read-only SQL is allowed (SELECT/WITH).
-- Dataset registry prevents redundant re-ingestion across sessions.
-- Query cache invalidates when datasets change (not time-based TTL).
-- AI output can be imperfect; verify important conclusions before operational use.
+This system is AI-driven and may produce imperfect results. Validate outputs before using them in critical applications.
+
+---
+
+## 🧩 Tech Stack
+
+- LangGraph, LangChain
+- Groq LLM
+- Streamlit
+- SQLite
+- Pandas, NumPy
+
+---
+
+## 💡 Use Cases
+
+- Natural language data querying
+- Automated data analysis
+- AI-powered BI tools
+- Conversational analytics systems
+
+---
+
+## 🏁 Conclusion
+
+Astra Query demonstrates how LLMs can power end-to-end data systems, enabling intelligent analytics without requiring SQL expertise.
+EOF
