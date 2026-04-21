@@ -21,7 +21,18 @@ Finance_data_analysis/
 |- app/
 |  |- app.py
 |- pipeline/
-|  |- health_analyzer.py
+|  |- health_analyzer.py              # compatibility facade
+|  |- orchestrator.py                 # main workflow orchestration
+|  |- schema_metadata.py              # metadata + schema utilities
+|  |- sql_validation.py               # SQL safety and table validation
+|  |- config.py                       # DB path and constants
+|  |- llm_client.py                   # Groq LLM factory
+|  |- agents/
+|  |  |- __init__.py
+|  |  |- sql_generator_agent.py
+|  |  |- insight_generator_agent.py
+|  |  |- prompt_creation_agent.py
+|  |  |- data_preprocessing_agent.py
 |  |- __init__.py
 |- evaluation/
 |  |- evaluation_framework.py
