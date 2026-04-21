@@ -1,163 +1,195 @@
-# GenAI Health Data Analysis
+# Dynamic Data Analyzer
 
-An intelligent health data analysis system powered by LangGraph and Groq LLM. This project features an agentic pipeline that converts natural language queries into SQL, executes them, and generates actionable insights from health datasets.
+AI-assisted analytics app for uploaded CSV/XLSX/XLSM datasets.
 
-## 🏗️ Project Structure
+The system performs deterministic preprocessing during ingestion, stores cleaned data in SQLite, generates schema-aware SQL, executes safe read-only queries, and produces analytical insights.
 
+## What This Project Does
+
+- Upload one or more files from the UI.
+- Run initial data audit and preprocessing automatically.
+- Persist cleaned tables and metadata to SQLite.
+- Build prompts for a 4-agent pipeline.
+- Convert natural language questions to safe SQLite queries.
+- Execute query and generate insight text from results.
+- Show preprocessing preview, transformations, and prompt details in UI.
+
+## Current Project Structure
+
+```text
+Finance_data_analysis/
+|- app/
+|  |- app.py
+|- pipeline/
+|  |- health_analyzer.py
+|  |- __init__.py
+|- evaluation/
+|  |- evaluation_framework.py
+|  |- run_evaluation.py
+|  |- __init__.py
+|- Data/
+|  |- dynamic_data.db
+|  |- health_data.db
+|  |- raw/
+|- preprocess/                # currently empty
+|- requirements.txt
+|- README.md
+|- .env                       # optional, for GROQ_API_KEY
 ```
-GenAI-Health-Data-Analysis/
-│
-├── app/
-│   └── app.py                      # Streamlit UI
-│
-├── pipeline/
-│   └── health_analyzer.py          # Agentic LangGraph pipeline
-│
-├── evaluation/
-│   ├── evaluation_framework.py     # Evaluation metrics and test cases
-│   └── run_evaluation.py           # Evaluation runner script
-│
-├── data/
-│   ├── raw/                        # Original datasets
-│   ├── processed/                  # Processed data
-│   └── health_data.db              # SQLite database
-│
-├── preprocess/
-│   └── data_preprocessing.py       # Data preprocessing utilities
-│
-├── .env.example                    # Environment variables template
-├── .gitignore
-├── requirements.txt
-└── README.md
+
+## Setup and Run
+
+### 1. Create and activate environment
+
+Windows PowerShell:
+
+```powershell
+python -m venv env
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned
+& env\Scripts\Activate.ps1
 ```
 
-## ✨ Features
-
-- **Natural Language Queries**: Ask health-related questions in plain English
-- **Agentic LangGraph Pipeline**: Multi-agent system with specialized roles:
-  - 🔍 SQL Generator Agent
-  - ⚙️ Query Executor Agent
-  - 💡 Insight Generator Agent
-  - ✅ Validator Agent
-- **Streamlit UI**: Clean, modern interface for data exploration
-- **Evaluation Framework**: Comprehensive testing and quality metrics
-
-## 🚀 Quick Start
-
-### 1. Clone the Repository
+Linux/macOS:
 
 ```bash
-git clone <your-repo-url>
-cd healthcare
+python -m venv env
+source env/bin/activate
 ```
 
-### 2. Set Up Python Environment
-
-```bash
-python -m venv .venv
-.venv\Scripts\activate  # Windows
-# or
-source .venv/bin/activate  # Linux/Mac
-```
-
-### 3. Install Dependencies
+### 2. Install dependencies
 
 ```bash
 pip install -r requirements.txt
 ```
 
-### 4. Configure Environment Variables
+### 3. (Optional) Configure LLM key
 
-```bash
-copy .env.example .env
-```
+Create/update .env with:
 
-Edit `.env` and add your Groq API key:
-```
+```env
 GROQ_API_KEY=your_actual_api_key_here
 ```
 
-### 5. Preprocess Data (First Time Only)
+If GROQ_API_KEY is missing, fallback behavior is used for SQL/analysis messaging.
 
-```bash
-python Preprocess/data_preprocessing.py
-```
-
-This will:
-- Load datasets from `data/raw/`
-- Clean and validate data
-- Create SQLite database at `data/health_data.db`
-
-### 6. Run the Application
+### 4. Run Streamlit app
 
 ```bash
 streamlit run app/app.py
 ```
 
-The app will open in your browser at `http://localhost:8501`
+Open:
+http://localhost:8501
 
-## 📊 Usage Examples
+## Pipeline Architecture
 
-Try these queries in the Streamlit interface:
+### End-to-end flow
 
-- "What is the average BMI of smokers?"
-- "How many patients have high stress levels?"
-- "Show correlation between alcohol consumption and blood pressure"
-- "Which age group has the highest prevalence of chronic kidney disease?"
+```text
+File Upload
+  -> Ingestion
+  -> Initial Audit
+  -> Deterministic Preprocessing
+  -> Store cleaned table + metadata in SQLite
+  -> Build schema payload
+  -> Prompt Creation
+  -> SQL Generation
+  -> Validation/Safety checks
+  -> SQL Execution
+  -> Insight Generation
+  -> UI output + query logging
+```
 
-## 🧪 Running Evaluations
+### Agent roles (4-agent view)
 
-Evaluate the pipeline performance:
+1. SQL Generator Agent
+- Input: user question + schema-aware SQL prompt.
+- Output: one SQLite SELECT/WITH query.
+
+2. Insight Generator Agent
+- Input: query, SQL, result preview/statistics.
+- Output: plain-text analytical insights.
+
+3. Prompt Creation Agent
+- Input: schema payload + inferred domain + user intent.
+- Output: SQL prompt and analysis prompt for downstream agents.
+
+4. Data Preprocessing Agent
+- Input: uploaded raw dataset.
+- Output: cleaned dataset, updated metadata, and transformation logs.
+
+### Preprocessing Agent behavior (ingestion stage)
+
+Implemented in ingestion logic before downstream querying:
+
+- Missing value handling
+  - Numeric: median imputation
+  - Non-numeric: mode imputation (fallback UNKNOWN)
+- Duplicate removal
+- Optional outlier handling
+  - IQR clipping on numeric columns when applicable
+- Categorical encoding
+  - One-hot for low cardinality
+  - Label encoding for higher cardinality
+- Numeric normalization
+  - Z-score columns for original numerical features
+
+All preprocessing steps are logged and reproducible.
+
+## SQLite Data Storage
+
+Main DB path resolves to Data/dynamic_data.db.
+
+### User data tables
+- One cleaned table per uploaded file (sanitized table name).
+
+### Metadata tables
+- table_metadata
+- column_metadata
+- relationship_metadata
+- preprocessing_metadata
+- transformation_log
+- app_logs
+
+The UI includes a per-table confirmation showing whether processed data is stored in SQLite and the stored row count.
+
+## UI Features
+
+- Multi-file upload (CSV/XLSX/XLSM)
+- Schema metadata explorer
+- Preprocessed dataset preview
+- Initial audit report (missing %, duplicates, anomalies)
+- Transformation log table
+- Display of all 4 agent prompts
+- Generated SQL, results table, and summary statistics
+- AI disclaimer on app load and result output
+
+## Evaluation
+
+Run from repository root.
+
+Quick mode:
 
 ```bash
 python evaluation/run_evaluation.py
 ```
 
-This generates:
-- SQL quality metrics
-- Execution success rates
-- Insight generation scores
-- Detailed report with timestamp
+Full mode:
 
-## 🗄️ Database Schema
+```bash
+python evaluation/run_evaluation.py full
+```
 
-### health_dataset_1 (2000 patients)
-- Patient demographics (Age, Sex, BMI)
-- Health conditions (Blood Pressure, Hemoglobin, Chronic diseases)
-- Lifestyle factors (Smoking, Alcohol, Diet, Stress)
+Full mode + save CSV/JSON reports:
 
-### health_dataset_2 (2000 patients)
-- Physical activity levels
-- Sleep patterns
-- Additional health metrics
+```bash
+python evaluation/run_evaluation.py save
+```
 
-## 🛠️ Technologies
+## Notes
 
-- **LangGraph**: Agentic workflow orchestration
-- **Groq**: High-speed LLM inference
-- **Streamlit**: Web UI framework
-- **Pandas**: Data manipulation
-- **SQLite**: Database storage
-- **Python-dotenv**: Environment management
-
-## 📝 Development
-
-### Project Scripts
-
-- `preprocess/data_preprocessing.py`: Process raw Excel files into SQLite DB
-- `pipeline/health_analyzer.py`: Core agentic pipeline logic
-- `evaluation/evaluation_framework.py`: Testing framework
-- `app/app.py`: Streamlit application
-
-### Adding New Features
-
-1. Modify the pipeline in `pipeline/health_analyzer.py`
-2. Update UI components in `app/app.py`
-3. Add test cases to `evaluation/evaluation_framework.py`
-4. Run evaluations to verify changes
-
-## 🔐 Security Notes
-
-- Use `.env.example` as a template
+- The preprocess directory is currently empty; preprocessing is upload-driven in pipeline/health_analyzer.py.
+- Only read-only SQL is allowed (SELECT/WITH).
+- AI output can be imperfect; verify important conclusions before operational use.
 
 

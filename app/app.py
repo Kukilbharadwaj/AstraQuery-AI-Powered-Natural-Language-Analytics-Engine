@@ -12,7 +12,10 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 from pipeline.health_analyzer import (
     DB_PATH,
     build_prompt_pack_for_schema,
+    check_processed_table_in_sqlite,
+    get_four_agent_prompts,
     get_schema_payload,
+    get_table_preview_after_preprocessing,
     ingest_and_register_files,
     query_health_data,
 )
@@ -166,6 +169,7 @@ st.markdown("""
 
 st.markdown('<h1 class="main-header">Dynamic Data Analyzer</h1>', unsafe_allow_html=True)
 st.markdown('<p class="sub-header">Upload multiple CSV/XLSX/XLSM files, generate schema-aware SQL, and receive domain-adaptive insights</p>', unsafe_allow_html=True)
+st.warning("⚠️ This analysis is AI-generated and may not be fully accurate. Please verify results before use.")
 
 
 init_logging_table()
@@ -185,6 +189,8 @@ if 'latest_domain' not in st.session_state:
     st.session_state.latest_domain = "general"
 if 'prompt_pack' not in st.session_state:
     st.session_state.prompt_pack = None
+if 'four_agent_prompts' not in st.session_state:
+    st.session_state.four_agent_prompts = {}
 
 
 with st.container():
@@ -212,6 +218,10 @@ with st.container():
                 st.session_state.prompt_pack = build_prompt_pack_for_schema(
                     db_path=DB_PATH,
                     allowed_tables=st.session_state.uploaded_table_name,
+                )
+                st.session_state.four_agent_prompts = get_four_agent_prompts(
+                    prompt_pack=st.session_state.prompt_pack,
+                    schema_payload=schema_payload,
                 )
 
                 if result["tables"]:
@@ -244,10 +254,73 @@ with st.container():
                     if not cols_df.empty:
                         st.dataframe(cols_df, use_container_width=True, hide_index=True)
 
+                    storage_status = check_processed_table_in_sqlite(table["table_name"], db_path=DB_PATH)
+                    if storage_status.get("stored"):
+                        st.success(
+                            f"Processed data is stored in SQLite. Rows: {storage_status.get('row_count', 0)}"
+                        )
+                    else:
+                        st.error("Processed data is not stored in SQLite for this table.")
+
+                    preview_df = get_table_preview_after_preprocessing(
+                        table_name=table["table_name"],
+                        db_path=DB_PATH,
+                        limit=10,
+                    )
+                    if not preview_df.empty:
+                        st.markdown("**Dataset Preview After Preprocessing**")
+                        st.dataframe(preview_df, use_container_width=True, hide_index=True)
+
+                    audit = table.get("audit") or {}
+                    if audit:
+                        st.markdown("**Initial Data Audit**")
+                        st.caption(
+                            f"Rows: {audit.get('row_count', 0)} | "
+                            f"Columns: {audit.get('column_count', 0)} | "
+                            f"Duplicate rows: {audit.get('duplicate_rows', 0)}"
+                        )
+                        missing_df = pd.DataFrame(audit.get("missing_values", []))
+                        if not missing_df.empty:
+                            st.dataframe(missing_df, use_container_width=True, hide_index=True)
+
+                    transforms = table.get("transformations") or []
+                    if transforms:
+                        st.markdown("**Preprocessing Transformations**")
+                        transform_df = pd.DataFrame(
+                            [
+                                {
+                                    "step_order": t.get("step_order"),
+                                    "step": t.get("step"),
+                                    "details": str(t.get("details", {})),
+                                }
+                                for t in transforms
+                            ]
+                        )
+                        st.dataframe(transform_df, use_container_width=True, hide_index=True)
+
+                    col_types = table.get("column_types") or {}
+                    if col_types:
+                        type_counts = {"categorical": 0, "numerical": 0, "datetime": 0}
+                        for _col, ctype in col_types.items():
+                            if ctype in type_counts:
+                                type_counts[ctype] += 1
+                        st.caption(
+                            "Final column types: "
+                            f"categorical={type_counts['categorical']}, "
+                            f"numerical={type_counts['numerical']}, "
+                            f"datetime={type_counts['datetime']}"
+                        )
+
                 rels = st.session_state.latest_schema_payload.get("relationships", [])
                 if rels:
                     st.markdown("**Detected Relationships**")
                     st.dataframe(pd.DataFrame(rels), use_container_width=True, hide_index=True)
+
+            with st.expander("All 4 Agent Prompts", expanded=False):
+                prompts = st.session_state.four_agent_prompts or {}
+                for agent_name, prompt_text in prompts.items():
+                    st.markdown(f"**{agent_name}**")
+                    st.code(prompt_text or "", language="text")
 
     st.markdown("---")
     st.markdown("### Ask a question about your uploaded data")
@@ -315,6 +388,7 @@ if analyze_button and user_query.strip():
             # Display results
             st.markdown("---")
             st.markdown("### Results")
+            st.warning("⚠️ This analysis is AI-generated and may not be fully accurate. Please verify results before use.")
 
             domain = result.get("domain", "general")
             st.caption(f"Detected domain: {domain}")
@@ -326,6 +400,8 @@ if analyze_button and user_query.strip():
             with st.expander("Prompt Agent Output", expanded=False):
                 st.markdown("**Analysis Prompt**")
                 st.code(result.get("analysis_prompt", ""), language="text")
+                st.markdown("**SQL Prompt**")
+                st.code(result.get("sql_prompt", ""), language="text")
                 source = "upload-time cached prompt" if st.session_state.prompt_pack else "query-time generated prompt"
                 st.caption(f"Prompt source: {source}")
 

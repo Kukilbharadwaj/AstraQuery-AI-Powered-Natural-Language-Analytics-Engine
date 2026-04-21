@@ -1,9 +1,11 @@
 import io
+import json
 import os
 import re
 import sqlite3
 from datetime import datetime
 
+import numpy as np
 import pandas as pd
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -19,6 +21,8 @@ EXCLUDED_TABLES = {
     "table_metadata",
     "column_metadata",
     "relationship_metadata",
+    "preprocessing_metadata",
+    "transformation_log",
 }
 
 
@@ -90,7 +94,325 @@ def _ensure_metadata_tables(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS preprocessing_metadata (
+            table_name TEXT PRIMARY KEY,
+            audit_json TEXT NOT NULL,
+            column_types_json TEXT NOT NULL,
+            transformations_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS transformation_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            table_name TEXT NOT NULL,
+            step_order INTEGER NOT NULL,
+            step_name TEXT NOT NULL,
+            details TEXT,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
     conn.commit()
+
+
+def _to_serializable(value):
+    if isinstance(value, (np.integer, np.floating, np.bool_)):
+        return value.item()
+    if isinstance(value, (pd.Timestamp, datetime)):
+        return value.isoformat()
+    if pd.isna(value):
+        return None
+    return value
+
+
+def _safe_json_dumps(data: dict | list) -> str:
+    return json.dumps(data, default=_to_serializable, ensure_ascii=True, sort_keys=True)
+
+
+def _column_semantic_type(series: pd.Series) -> str:
+    if pd.api.types.is_numeric_dtype(series):
+        return "numerical"
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return "datetime"
+    return "categorical"
+
+
+def run_initial_data_audit(df: pd.DataFrame, table_name: str) -> dict:
+    total_rows = len(df)
+    missing_report = []
+    dtype_map = {}
+    column_types = {"categorical": [], "numerical": [], "datetime": []}
+    anomalies = {"constant_columns": [], "high_cardinality_columns": []}
+
+    for col in df.columns:
+        series = df[col]
+        missing_count = int(series.isna().sum())
+        missing_pct = round((missing_count / total_rows) * 100, 2) if total_rows else 0.0
+        unique_count = int(series.nunique(dropna=True))
+
+        missing_report.append(
+            {
+                "column": str(col),
+                "missing_count": missing_count,
+                "missing_percentage": missing_pct,
+            }
+        )
+
+        dtype_map[str(col)] = str(series.dtype)
+        semantic_type = _column_semantic_type(series)
+        column_types[semantic_type].append(str(col))
+
+        if unique_count <= 1:
+            anomalies["constant_columns"].append(str(col))
+
+        if semantic_type == "categorical":
+            threshold = max(50, int(total_rows * 0.6))
+            if unique_count >= threshold:
+                anomalies["high_cardinality_columns"].append(str(col))
+
+    return {
+        "table_name": table_name,
+        "row_count": total_rows,
+        "column_count": int(len(df.columns)),
+        "missing_values": missing_report,
+        "column_types": column_types,
+        "dtypes": dtype_map,
+        "duplicate_rows": int(df.duplicated().sum()),
+        "anomalies": anomalies,
+    }
+
+
+def run_data_preprocessing(df: pd.DataFrame, audit: dict) -> tuple[pd.DataFrame, dict, list[dict]]:
+    cleaned_df = df.copy()
+    transformations = []
+    step_order = 1
+
+    duplicate_count = int(cleaned_df.duplicated().sum())
+    if duplicate_count > 0:
+        cleaned_df = cleaned_df.drop_duplicates().reset_index(drop=True)
+        transformations.append(
+            {
+                "step_order": step_order,
+                "step": "remove_duplicates",
+                "details": {"rows_removed": duplicate_count},
+            }
+        )
+        step_order += 1
+
+    for item in audit.get("missing_values", []):
+        col = item["column"]
+        if col not in cleaned_df.columns:
+            continue
+
+        series = cleaned_df[col]
+        missing_count = int(series.isna().sum())
+        if missing_count == 0:
+            continue
+
+        if pd.api.types.is_numeric_dtype(series):
+            fill_value = float(series.median()) if not series.dropna().empty else 0.0
+            cleaned_df[col] = series.fillna(fill_value)
+            strategy = "median_imputation"
+        else:
+            mode_series = series.mode(dropna=True)
+            fill_value = mode_series.iloc[0] if not mode_series.empty else "UNKNOWN"
+            cleaned_df[col] = series.fillna(fill_value)
+            strategy = "mode_imputation"
+
+        transformations.append(
+            {
+                "step_order": step_order,
+                "step": "handle_missing_values",
+                "details": {
+                    "column": col,
+                    "strategy": strategy,
+                    "imputed_count": missing_count,
+                    "fill_value": _to_serializable(fill_value),
+                },
+            }
+        )
+        step_order += 1
+
+    for col in cleaned_df.columns.tolist():
+        series = cleaned_df[col]
+        if not pd.api.types.is_numeric_dtype(series):
+            continue
+
+        non_null = series.dropna()
+        if len(non_null) < 8 or non_null.nunique() <= 1:
+            continue
+
+        q1 = float(non_null.quantile(0.25))
+        q3 = float(non_null.quantile(0.75))
+        iqr = q3 - q1
+        if iqr <= 0:
+            continue
+
+        lower = q1 - 1.5 * iqr
+        upper = q3 + 1.5 * iqr
+        clipped = non_null.clip(lower, upper)
+        outlier_count = int((non_null != clipped).sum())
+        if outlier_count == 0:
+            continue
+
+        cleaned_df[col] = series.clip(lower, upper)
+        transformations.append(
+            {
+                "step_order": step_order,
+                "step": "handle_outliers",
+                "details": {
+                    "column": col,
+                    "method": "iqr_clip",
+                    "lower_bound": lower,
+                    "upper_bound": upper,
+                    "affected_rows": outlier_count,
+                },
+            }
+        )
+        step_order += 1
+
+    for col in audit.get("column_types", {}).get("categorical", []):
+        if col not in cleaned_df.columns:
+            continue
+
+        series = cleaned_df[col].astype(str)
+        unique_values = sorted(series.dropna().unique().tolist())
+        unique_count = len(unique_values)
+
+        if unique_count <= 6:
+            dummies = pd.get_dummies(series, prefix=f"{col}__oh", dtype=int)
+            if not dummies.empty:
+                cleaned_df = pd.concat([cleaned_df, dummies], axis=1)
+                transformations.append(
+                    {
+                        "step_order": step_order,
+                        "step": "encode_categorical_one_hot",
+                        "details": {
+                            "column": col,
+                            "created_columns": dummies.columns.tolist(),
+                            "unique_count": unique_count,
+                        },
+                    }
+                )
+                step_order += 1
+        else:
+            mapping = {val: idx for idx, val in enumerate(unique_values)}
+            encoded_col = f"{col}__label"
+            cleaned_df[encoded_col] = series.map(mapping).astype("Int64")
+            transformations.append(
+                {
+                    "step_order": step_order,
+                    "step": "encode_categorical_label",
+                    "details": {
+                        "column": col,
+                        "target_column": encoded_col,
+                        "unique_count": unique_count,
+                        "mapping_sample": dict(list(mapping.items())[:20]),
+                    },
+                }
+            )
+            step_order += 1
+
+    original_numerical_cols = [
+        col for col in audit.get("column_types", {}).get("numerical", []) if col in cleaned_df.columns
+    ]
+    for col in original_numerical_cols:
+        series = cleaned_df[col]
+        if series.nunique(dropna=True) <= 1:
+            continue
+
+        mean_val = float(series.mean())
+        std_val = float(series.std(ddof=0))
+        if std_val == 0:
+            continue
+
+        z_col = f"{col}__zscore"
+        cleaned_df[z_col] = ((series - mean_val) / std_val).round(6)
+        transformations.append(
+            {
+                "step_order": step_order,
+                "step": "normalize_numeric_zscore",
+                "details": {
+                    "column": col,
+                    "target_column": z_col,
+                    "mean": mean_val,
+                    "std": std_val,
+                },
+            }
+        )
+        step_order += 1
+
+    final_column_metadata = {}
+    for col in cleaned_df.columns:
+        final_column_metadata[str(col)] = {
+            "dtype": str(cleaned_df[col].dtype),
+            "semantic_type": _column_semantic_type(cleaned_df[col]),
+        }
+
+    summary = {
+        "initial_rows": int(audit.get("row_count", len(df))),
+        "final_rows": int(len(cleaned_df)),
+        "initial_columns": int(audit.get("column_count", len(df.columns))),
+        "final_columns": int(len(cleaned_df.columns)),
+        "transformations_count": int(len(transformations)),
+    }
+
+    return cleaned_df, {"column_metadata": final_column_metadata, "summary": summary}, transformations
+
+
+def _persist_preprocessing_logs(
+    conn: sqlite3.Connection,
+    table_name: str,
+    audit: dict,
+    final_metadata: dict,
+    transformations: list[dict],
+) -> None:
+    now = datetime.now().isoformat()
+    conn.execute("DELETE FROM transformation_log WHERE table_name = ?", (table_name,))
+
+    for item in transformations:
+        conn.execute(
+            """
+            INSERT INTO transformation_log (table_name, step_order, step_name, details, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                table_name,
+                int(item.get("step_order", 0)),
+                str(item.get("step", "unknown_step")),
+                _safe_json_dumps(item.get("details", {})),
+                now,
+            ),
+        )
+
+    semantic_types = {
+        col: details.get("semantic_type", "categorical")
+        for col, details in final_metadata.get("column_metadata", {}).items()
+    }
+    conn.execute(
+        """
+        INSERT INTO preprocessing_metadata (
+            table_name, audit_json, column_types_json, transformations_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(table_name) DO UPDATE SET
+            audit_json=excluded.audit_json,
+            column_types_json=excluded.column_types_json,
+            transformations_json=excluded.transformations_json,
+            updated_at=excluded.updated_at
+        """,
+        (
+            table_name,
+            _safe_json_dumps(audit),
+            _safe_json_dumps(semantic_types),
+            _safe_json_dumps(transformations),
+            now,
+        ),
+    )
 
 
 def _dtype_label(series: pd.Series) -> str:
@@ -248,6 +570,7 @@ def ingest_and_register_files(uploaded_files, db_path: str = DB_PATH) -> dict:
     _ensure_metadata_tables(conn)
 
     ingested_tables = []
+    preprocessing_reports = []
     errors = []
 
     for uploaded_file in uploaded_files:
@@ -278,9 +601,20 @@ def ingest_and_register_files(uploaded_files, db_path: str = DB_PATH) -> dict:
                 continue
 
             table_name = sanitize_table_name(file_name)
-            df.to_sql(table_name, conn, if_exists="replace", index=False)
+            audit = run_initial_data_audit(df=df, table_name=table_name)
+            cleaned_df, final_metadata, transformations = run_data_preprocessing(df=df, audit=audit)
 
-            possible_pks = _infer_possible_primary_keys(df)
+            # Persist deterministic, cleaned dataset for all downstream operations.
+            cleaned_df.to_sql(table_name, conn, if_exists="replace", index=False)
+            _persist_preprocessing_logs(
+                conn=conn,
+                table_name=table_name,
+                audit=audit,
+                final_metadata=final_metadata,
+                transformations=transformations,
+            )
+
+            possible_pks = _infer_possible_primary_keys(cleaned_df)
             uploaded_at = datetime.now().isoformat()
 
             conn.execute(
@@ -298,7 +632,7 @@ def ingest_and_register_files(uploaded_files, db_path: str = DB_PATH) -> dict:
                 (
                     table_name,
                     file_name,
-                    len(df),
+                    len(cleaned_df),
                     uploaded_at,
                     ",".join(possible_pks),
                     "",
@@ -306,8 +640,8 @@ def ingest_and_register_files(uploaded_files, db_path: str = DB_PATH) -> dict:
             )
 
             conn.execute("DELETE FROM column_metadata WHERE table_name = ?", (table_name,))
-            for col in df.columns:
-                series = df[col]
+            for col in cleaned_df.columns:
+                series = cleaned_df[col]
                 sample_values = ", ".join(series.dropna().astype(str).head(5).tolist())
                 conn.execute(
                     """
@@ -328,6 +662,19 @@ def ingest_and_register_files(uploaded_files, db_path: str = DB_PATH) -> dict:
                 )
 
             ingested_tables.append(table_name)
+            preprocessing_reports.append(
+                {
+                    "table_name": table_name,
+                    "audit": audit,
+                    "summary": final_metadata.get("summary", {}),
+                    "transformations": transformations,
+                    "final_columns": list(final_metadata.get("column_metadata", {}).keys()),
+                    "column_types": {
+                        col: info.get("semantic_type")
+                        for col, info in final_metadata.get("column_metadata", {}).items()
+                    },
+                }
+            )
         except Exception as exc:
             errors.append(f"{file_name}: {exc}")
 
@@ -346,6 +693,7 @@ def ingest_and_register_files(uploaded_files, db_path: str = DB_PATH) -> dict:
         "errors": errors,
         "domain": domain,
         "relationships": relationships,
+        "preprocessing_reports": preprocessing_reports,
     }
 
 
@@ -442,6 +790,39 @@ def get_schema_payload(
                 }
             )
 
+        preprocess_rows = conn.execute(
+            """
+            SELECT table_name, audit_json, column_types_json, transformations_json, updated_at
+            FROM preprocessing_metadata
+            ORDER BY table_name
+            """
+        ).fetchall()
+
+        for row in preprocess_rows:
+            table_name = row[0]
+            if table_name not in table_map:
+                continue
+
+            try:
+                audit_json = json.loads(row[1] or "{}")
+            except json.JSONDecodeError:
+                audit_json = {}
+
+            try:
+                column_types_json = json.loads(row[2] or "{}")
+            except json.JSONDecodeError:
+                column_types_json = {}
+
+            try:
+                transformations_json = json.loads(row[3] or "[]")
+            except json.JSONDecodeError:
+                transformations_json = []
+
+            table_map[table_name]["audit"] = audit_json
+            table_map[table_name]["column_types"] = column_types_json
+            table_map[table_name]["transformations"] = transformations_json
+            table_map[table_name]["preprocessing_updated_at"] = row[4]
+
         payload = {
             "tables": list(table_map.values()),
             "relationships": relationships,
@@ -468,6 +849,24 @@ def schema_context_from_payload(schema_payload: dict) -> str:
             nullable = "NULLABLE" if col["is_nullable"] else "NOT NULL"
             col_bits.append(f"{col['column_name']} ({col['data_type']}, {nullable})")
         lines.append("Columns: " + ", ".join(col_bits))
+
+        column_types = table.get("column_types") or {}
+        if column_types:
+            type_counts = {"categorical": 0, "numerical": 0, "datetime": 0}
+            for _name, semantic_type in column_types.items():
+                if semantic_type in type_counts:
+                    type_counts[semantic_type] += 1
+            lines.append(
+                "Column types (preprocessed): "
+                f"categorical={type_counts['categorical']}, "
+                f"numerical={type_counts['numerical']}, "
+                f"datetime={type_counts['datetime']}"
+            )
+
+        transformations = table.get("transformations") or []
+        if transformations:
+            step_names = [item.get("step", "unknown") for item in transformations[:8]]
+            lines.append("Transformations applied: " + ", ".join(step_names))
         lines.append("")
 
     if schema_payload.get("relationships"):
@@ -620,6 +1019,66 @@ STRICT_ANALYSIS_OUTPUT_RULES = """Output constraints:
 4. If requested fields are missing, state that briefly and still summarize what is available.
 5. Keep response as plain analytical text only.
 """
+
+
+def get_four_agent_prompts(prompt_pack: dict, schema_payload: dict) -> dict:
+    """Expose all pipeline prompts/messages in a UI-friendly structure."""
+    sql_prompt = prompt_pack.get("sql_prompt", "")
+    analysis_prompt = prompt_pack.get("analysis_prompt", "")
+    available_tables = ", ".join(t["table_name"] for t in schema_payload.get("tables", [])) or "none"
+
+    prompt_creation_agent_prompt = (
+        "You are Prompt Creation Agent. Generate domain-adaptive SQL and analysis prompts "
+        "from schema metadata and inferred domain. Ensure prompts are concise, deterministic, and grounded "
+        f"in uploaded tables only. Available tables: {available_tables}."
+    )
+    data_preprocessing_agent_prompt = (
+        "You are Data Preprocessing Agent. Perform deterministic preprocessing before downstream tasks: "
+        "audit missing values, detect column types, remove duplicates, impute missing values, encode categorical "
+        "features, optionally handle outliers, and log all transformations without dropping columns unless necessary."
+    )
+
+    return {
+        "SQL Generator Agent": sql_prompt,
+        "Insight Generator Agent": analysis_prompt,
+        "Prompt Creation Agent": prompt_creation_agent_prompt,
+        "Data Preprocessing Agent": data_preprocessing_agent_prompt,
+    }
+
+
+def get_table_preview_after_preprocessing(
+    table_name: str,
+    db_path: str = DB_PATH,
+    limit: int = 10,
+) -> pd.DataFrame:
+    safe_limit = max(1, min(int(limit), 200))
+    conn = sqlite3.connect(db_path)
+    try:
+        query = f'SELECT * FROM "{table_name}" LIMIT {safe_limit}'
+        return pd.read_sql_query(query, conn)
+    finally:
+        conn.close()
+
+
+def check_processed_table_in_sqlite(table_name: str, db_path: str = DB_PATH) -> dict:
+    conn = sqlite3.connect(db_path)
+    try:
+        exists_row = conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name = ?",
+            (table_name,),
+        ).fetchone()
+        exists = bool(exists_row and exists_row[0] > 0)
+        if not exists:
+            return {"table_name": table_name, "stored": False, "row_count": 0}
+
+        row_count = conn.execute(f'SELECT COUNT(*) FROM "{table_name}"').fetchone()[0]
+        return {
+            "table_name": table_name,
+            "stored": True,
+            "row_count": int(row_count),
+        }
+    finally:
+        conn.close()
 
 
 def _extract_sql_statement(raw_output: str) -> str:
